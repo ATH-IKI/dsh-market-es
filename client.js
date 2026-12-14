@@ -113,6 +113,7 @@ window.__ModuleLoader__.load({
         'autoTrans.title':
           'Traduce automáticamente al español las descripciones del Plugin Market oficial. Puedes desactivarlo aquí mismo.',
         'autoTrans.status': 'Market oficial: {0} en español',
+        'autoTrans.short': 'Traductor ES',
         'status.translating': 'Traduciendo…',
         'status.off': 'Traducción apagada: verás el inglés',
         'stale': 'catálogo en segundo plano',
@@ -166,6 +167,7 @@ window.__ModuleLoader__.load({
         'autoTrans.title':
           'Automatically translate the official Plugin Market descriptions into Spanish. You can turn it off here.',
         'autoTrans.status': 'Official Market: {0} in Spanish',
+        'autoTrans.short': 'Translator ES',
         'status.translating': 'Translating…',
         'status.off': 'Translation off: showing English',
         'stale': 'catalog refreshing',
@@ -1401,7 +1403,76 @@ window.__ModuleLoader__.load({
           return res; // el mercado nunca debe romperse por nuestra culpa
         }
       };
-    })();
+     })();
+
+    /* ------------------------------------------------------------------ *
+     * Interruptor «Traductor ES» junto al de «AI search» del Discover
+     * oficial. No hay slot del market ahí, así que se inyecta en el DOM
+     * usando las clases del propio módulo CSS del market (prefijo hash +
+     * «aiGroup/aiLabel/switch/switchKnob»): idéntico look, tema incluido.
+     * ------------------------------------------------------------------ */
+
+    let esToggleTimer = 0;
+
+    function buildEsToggle(aiGroup) {
+      const first = aiGroup.classList.length ? aiGroup.classList[0] : '';
+      const at = first.indexOf('aiGroup');
+      if (!first || at < 0) return null;
+      const p = first.slice(0, at); // prefijo del módulo CSS, p. ej. «nUhMVa_»
+      const wrap = document.createElement('span');
+      wrap.className = p + 'aiGroup';
+      wrap.setAttribute('data-dshme-es-toggle', 'true');
+      wrap.title = t('autoTrans.title');
+      wrap.addEventListener('mousedown', (event) => event.preventDefault());
+      const lab = document.createElement('span');
+      lab.className = p + 'aiLabel';
+      lab.textContent = t('autoTrans.short');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('role', 'switch');
+      button.setAttribute('aria-label', t('autoTrans.title'));
+      const paint = () => {
+        const on = settings.marketAuto !== false;
+        button.setAttribute('aria-checked', String(on));
+        button.className = on ? p + 'switch ' + p + 'switchOn' : p + 'switch';
+      };
+      button.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        settings.marketAuto = settings.marketAuto === false; // era false → true
+        saveSettings();
+        paint();
+      });
+      const knob = document.createElement('span');
+      knob.className = p + 'switchKnob';
+      button.appendChild(knob);
+      paint();
+      wrap.append(lab, button);
+      return wrap;
+    }
+
+    function injectEsToggle() {
+      try {
+        if (document.querySelector('[data-dshme-es-toggle]')) return;
+        const group = document.querySelector('[class*="aiGroup"]');
+        if (!group || !group.parentNode) return;
+        const node = buildEsToggle(group);
+        if (node) group.parentNode.insertBefore(node, group.nextSibling);
+      } catch {
+        /* sin Discover visible: nada que hacer de momento */
+      }
+    }
+
+    if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
+      new MutationObserver(() => {
+        if (esToggleTimer) return;
+        esToggleTimer = setTimeout(() => {
+          esToggleTimer = 0;
+          injectEsToggle();
+        }, 350);
+      }).observe(document.documentElement, { childList: true, subtree: true });
+      injectEsToggle();
+    }
 
     /* ------------------------------------------------------------------ *
      * Registro

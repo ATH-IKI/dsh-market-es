@@ -51,6 +51,8 @@ dsh plugin --profile web add github:ATH-IKI/dsh-market-es
   oficial muestra español solo porque su propia cascada dice `description[lang] || description.en`.
   El inglés original queda intacto, comparte caché con esta pestaña, y el interruptor
   **«Traducir el Market oficial»** de la barra de herramientas lo enciende o apaga.
+  Además (v1.2), el interruptor **«Traductor ES»** aparece directamente en la barra del Discover
+  oficial, al lado de *AI search*, con el mismo look que los controles nativos del market.
 
 ## Motores de traducción
 
