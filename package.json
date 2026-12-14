@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "dsh-market-es",
   "version": "1.2.0",
   "type": "module",
@@ -8,7 +8,14 @@
     "type": "git",
     "url": "git+https://github.com/ATH-IKI/dsh-market-es.git"
   },
-  "keywords": ["dsh-plugin", "spanish", "espanol", "market", "traduccion", "i18n"],
+  "keywords": [
+    "dsh-plugin",
+    "spanish",
+    "espanol",
+    "market",
+    "traduccion",
+    "i18n"
+  ],
   "engines": {
     "dsh": "^0.3.0-rc.1"
   },
