@@ -2,20 +2,13 @@
   "name": "dsh-market-es",
   "version": "1.2.0",
   "type": "module",
-  "description": "PestaÃ±a Â«Market en espaÃ±olÂ» en la pÃ¡gina Plugins de DSH: catÃ¡logo comunitario con descripciones traducidas automÃ¡ticamente al espaÃ±ol.",
+  "description": "Pestaña «Market en español» en la página Plugins de DSH: catálogo comunitario con descripciones traducidas automáticamente al español.",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ATH-IKI/dsh-market-es.git"
   },
-  "keywords": [
-    "dsh-plugin",
-    "spanish",
-    "espanol",
-    "market",
-    "traduccion",
-    "i18n"
-  ],
+  "keywords": ["dsh-plugin", "spanish", "espanol", "market", "traduccion", "i18n"],
   "engines": {
     "dsh": "^0.3.0-rc.1"
   },
