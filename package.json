@@ -1,0 +1,41 @@
+{
+  "name": "dsh-market-es",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Pestaña «Market en español» en la página Plugins de DSH: catálogo comunitario con descripciones traducidas automáticamente al español.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ATH-IKI/dsh-market-es.git"
+  },
+  "keywords": ["dsh-plugin", "spanish", "espanol", "market", "traduccion", "i18n"],
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}

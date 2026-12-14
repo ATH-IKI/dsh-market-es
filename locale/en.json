@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Market en español",
+    "description": "A Spanish-language storefront for the community catalog: a sidebar entry (globe icon) and a «Market en español» tab on the Plugins page. Same plugins as Discover, with descriptions machine-translated into Spanish (Microsoft → Google → MyMemory chain, cached), Spanish category names and security warnings, search in Spanish, and one-click install through the same market installer. The only outbound requests are the public catalog, translation lookups, and the install request when you press Install. The UI is always Spanish, whatever the app language."
+  }
+}

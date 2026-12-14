@@ -1,0 +1,6 @@
+# dsh-market-es: añade la pestaña «Market en español» a la página Plugins.
+# Todo el trabajo ocurre en la mitad cliente (client.js); esta fila solo
+# monta el paquete para que el cargador le entregue el contexto de cliente.
+- insert:
+    - id: dsh-market-es
+      name: 'dsh-market-es'

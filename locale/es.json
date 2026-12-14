@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Market en español",
+    "description": "Escaparate en español del catálogo comunitario: entrada en la barra lateral (icono de globo) y pestaña «Market en español» en la página Plugins. Los mismos plugins que Discover, con descripciones traducidas automáticamente al español (Microsoft → Google → MyMemory, con caché), categorías y alertas de seguridad en español, búsqueda en español e instalación a un clic con el mismo instalador del market. Las únicas salidas a internet son el catálogo público, las consultas de traducción y la orden de instalar al pulsar Instalar. La interfaz siempre está en español, sea cual sea el idioma de la app."
+  }
+}
