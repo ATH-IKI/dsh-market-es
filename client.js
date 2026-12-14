@@ -109,6 +109,10 @@ window.__ModuleLoader__.load({
         'engine.mymemory': 'MyMemory',
         'engine.off': 'Apagado (solo inglés)',
         'engine.now': 'Traduciendo con: {0}',
+        'autoTrans.label': 'Traducir el Market oficial',
+        'autoTrans.title':
+          'Traduce automáticamente al español las descripciones del Plugin Market oficial. Puedes desactivarlo aquí mismo.',
+        'autoTrans.status': 'Market oficial: {0} en español',
         'status.translating': 'Traduciendo…',
         'status.off': 'Traducción apagada: verás el inglés',
         'stale': 'catálogo en segundo plano',
@@ -158,6 +162,10 @@ window.__ModuleLoader__.load({
         'engine.mymemory': 'MyMemory',
         'engine.off': 'Off (English only)',
         'engine.now': 'Translating with: {0}',
+        'autoTrans.label': 'Translate official Market',
+        'autoTrans.title':
+          'Automatically translate the official Plugin Market descriptions into Spanish. You can turn it off here.',
+        'autoTrans.status': 'Official Market: {0} in Spanish',
         'status.translating': 'Translating…',
         'status.off': 'Translation off: showing English',
         'stale': 'catalog refreshing',
@@ -250,7 +258,7 @@ window.__ModuleLoader__.load({
      * Preferencias del usuario (persistidas en el navegador)
      * ------------------------------------------------------------------ */
 
-    const settings = Object.assign({ engine: 'auto', sort: 'featured' }, loadJson(LS_SET, {}));
+    const settings = Object.assign({ engine: 'auto', sort: 'featured', marketAuto: true }, loadJson(LS_SET, {}));
 
     /** Traducción ya enlazada; la asigna apply() para que el overlay la use sin props. */
     let T = (key) => key;
@@ -1164,6 +1172,20 @@ window.__ModuleLoader__.load({
             ),
           ),
           h(
+            'label',
+            { style: { display: 'flex', gap: 6, alignItems: 'center', color: C.dim, fontSize: 12, cursor: 'pointer' }, title: t('autoTrans.title') },
+            h('input', {
+              type: 'checkbox',
+              checked: settings.marketAuto !== false,
+              onChange: (event) => {
+                settings.marketAuto = event.target.checked;
+                saveSettings();
+                setEngineTick((x) => x + 1);
+              },
+            }),
+            t('autoTrans.label'),
+          ),
+          h(
             'button',
             { style: S.iconBtn, onClick: () => setReload((x) => x + 1), title: t('retry') },
             '↻',
@@ -1184,6 +1206,9 @@ window.__ModuleLoader__.load({
                     : lastEngine
                       ? t('engine.now', t('engine.' + lastEngine))
                       : '',
+                settings.marketAuto !== false && settings.engine !== 'off' && autoTransCount > 0
+                  ? t('autoTrans.status', autoTransCount)
+                  : '',
               ]
                 .filter(Boolean)
                 .join('  ·  ')
@@ -1243,6 +1268,140 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M12 3c2.6 2.7 4 5.8 4 9s-1.4 6.3-4 9c-2.6-2.7-4-5.8-4-9s1.4-6.3 4-9z' }),
       );
     }
+
+    /* ------------------------------------------------------------------ *
+     * Traducción automática del Plugin Market oficial
+     *
+     * El panel oficial pide el catálogo con fetch() al enrutador local
+     * /dsh-market/registry y muestra `description[lang] || description.en`.
+     * Con la app en español su primera búsqueda es `description.es`… campo
+     * que el catálogo no trae. Interceptamos esa respuesta y se lo
+     * inyectamos traducido: el oficial lo elige solo, como fue diseñado.
+     * El inglés original queda intacto y cualquier fallo devuelve la
+     * respuesta sin tocar. Interruptor en la barra de herramientas.
+     * ------------------------------------------------------------------ */
+
+    const AUTO_RE = /\/dsh-market\/registry\b/;
+    const AUTO_CAP = 80; // máximo de descripciones nuevas por respuesta
+    let autoTransCount = 0; // entradas servidas en español (para el estado)
+
+    async function autoTranslateCatalog(data) {
+      const holders = new Map(); // clave -> { base, descs: [objeto description] }
+      const todo = new Set(); // textos esperando traducción
+      let changed = 0;
+      const visit = (node, depth) => {
+        if (!node || typeof node !== 'object' || depth > 6) return;
+        if (Array.isArray(node)) {
+          for (const item of node) visit(item, depth + 1);
+          return;
+        }
+        const desc = node.description;
+        if (desc && typeof desc === 'object' && !Array.isArray(desc)) {
+          if (typeof desc.es === 'string') return; // ya venía o ya la pusimos
+          const base =
+            typeof desc.en === 'string' && desc.en.length >= 10
+              ? desc.en
+              : typeof desc.zh === 'string' && desc.zh.length >= 10
+                ? desc.zh
+                : null;
+          if (base && holders.size + todo.size < AUTO_CAP) {
+            const key = 'es:' + hash32(base);
+            if (typeof cache[key] === 'string') {
+              desc.es = cache[key];
+              changed++;
+            } else {
+              todo.add(base);
+              const slot = holders.get(key);
+              if (slot) slot.descs.push(desc);
+              else holders.set(key, { base, descs: [desc] });
+            }
+          }
+          return;
+        }
+        for (const k in node) {
+          const v = node[k];
+          if (v && typeof v === 'object') visit(v, depth + 1);
+        }
+      };
+      visit(data, 0);
+
+      if (todo.size) {
+        const texts = [...todo];
+        const done = {}; // texto -> traducción
+        const order = ENGINE_ORDER[settings.engine] || ENGINE_ORDER.auto;
+        if (order.includes('ms') && (cooldown.ms || 0) <= Date.now()) {
+          try {
+            for (let i = 0; i < texts.length; i += 50) {
+              const part = texts.slice(i, i + 50);
+              const outs = await trMs(part, 'es'); // ¡lote! 50 textos por petición
+              part.forEach((tx, j) => {
+                const tr = (outs[j] || '').trim();
+                if (tr && tr !== tx) {
+                  done[tx] = tr;
+                  cacheSet('es:' + hash32(tx), tr);
+                }
+              });
+            }
+          } catch {
+            cooldown.ms = Date.now() + 60 * 1000;
+          }
+        }
+        const missing = texts.filter((tx) => !done[tx]);
+        if (missing.length && order.includes('gtx') && (cooldown.gtx || 0) <= Date.now()) {
+          // Google de reserva, en paralelo moderado, solo lo que faltó.
+          for (let i = 0; i < missing.length; i += 3) {
+            const group = missing.slice(i, i + 3);
+            const outs = await Promise.all(group.map((tx) => trGtx(tx, 'es').catch(() => '')));
+            group.forEach((tx, j) => {
+              const tr = (outs[j] || '').trim();
+              if (tr && tr !== tx) {
+                done[tx] = tr;
+                cacheSet('es:' + hash32(tx), tr);
+              }
+            });
+          }
+        }
+        for (const { base, descs } of holders.values()) {
+          const tr = done[base];
+          if (tr) {
+            for (const desc of descs) {
+              desc.es = tr;
+              changed++;
+            }
+          }
+        }
+      }
+      return changed;
+    }
+
+    (function installMarketAutoTranslate() {
+      if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = async function patchedFetch(input, init) {
+        const res = await originalFetch(input, init);
+        try {
+          if (settings.marketAuto === false || settings.engine === 'off') return res;
+          const url = typeof input === 'string' ? input : input && input.url ? String(input.url) : '';
+          if (!AUTO_RE.test(url)) return res;
+          if (!res.ok || res.status !== 200) return res;
+          const ct = (res.headers && res.headers.get('content-type')) || '';
+          if (!/json/i.test(ct)) return res;
+          const text = await res.clone().text();
+          if (text.length < 48 || text.length > 6 * 1024 * 1024) return res;
+          const data = JSON.parse(text);
+          const n = await autoTranslateCatalog(data);
+          if (!n) return res;
+          autoTransCount += n;
+          const headers = new Headers();
+          res.headers.forEach((value, key) => {
+            if (key !== 'content-length' && key !== 'content-encoding') headers.set(key, value);
+          });
+          return new Response(JSON.stringify(data), { status: 200, statusText: res.statusText, headers });
+        } catch {
+          return res; // el mercado nunca debe romperse por nuestra culpa
+        }
+      };
+    })();
 
     /* ------------------------------------------------------------------ *
      * Registro

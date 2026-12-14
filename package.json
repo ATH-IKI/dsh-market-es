@@ -1,8 +1,8 @@
-{
+﻿{
   "name": "dsh-market-es",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
-  "description": "Pestaña «Market en español» en la página Plugins de DSH: catálogo comunitario con descripciones traducidas automáticamente al español.",
+  "description": "PestaÃ±a Â«Market en espaÃ±olÂ» en la pÃ¡gina Plugins de DSH: catÃ¡logo comunitario con descripciones traducidas automÃ¡ticamente al espaÃ±ol.",
   "license": "MIT",
   "repository": {
     "type": "git",
