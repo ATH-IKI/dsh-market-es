@@ -104,11 +104,12 @@ function makeTranslate(ctx, state, cache, logger, opts = {}) {
   // vuelo y ≥1.5 s → ≤40/min ≈ 2,400/h). La cola respeta el orden de llegada
   // = orden del catálogo = lo que el usuario ve primero; el resto se drena
   // solo, de fondo. Fallidos: backoff failTtlMs (no re-tormenta por lectura).
-  const maxActive = Number.isFinite(opts.maxActive) ? opts.maxActive : 2;
-  const minGapMs = Number.isFinite(opts.minGapMs) ? opts.minGapMs : 1500;
-  const failTtlMs = Number.isFinite(opts.failTtlMs) ? opts.failTtlMs : 30 * 60 * 1000;
+  const maxActive = Number.isFinite(opts.maxActive) ? opts.maxActive : 3;
+  const minGapMs = Number.isFinite(opts.minGapMs) ? opts.minGapMs : 1200;
+  const failTtlMs = Number.isFinite(opts.failTtlMs) ? opts.failTtlMs : 10 * 60 * 1000;
   const noGtx = opts.noGtx === true; // self-test: cero red real
   const failed = new Map(); // clave -> timestamp del próximo reintento permitido
+  const attempts = new Map(); // clave -> fallos seguidos (backoff exponencial)
   let active = 0;
   let lastStart = 0;
   const waiters = [];
@@ -196,9 +197,15 @@ function makeTranslate(ctx, state, cache, logger, opts = {}) {
         inflight.delete(key);
         if (out) {
           failed.delete(key);
+          attempts.delete(key);
           return remember(src, out);
         }
-        failed.set(key, Date.now() + failTtlMs);
+        // Backoff exponencial (10 → 20 → 30 min, topado): el auto-refresh del
+        // market re-dispara todo el catálogo de golpe y los fallos bajo esa
+        // avalancha antes quedaban congelados 30 min; ahora se auto-curan.
+        const n = (attempts.get(key) || 0) + 1;
+        attempts.set(key, n);
+        failed.set(key, Date.now() + Math.min(failTtlMs * 2 ** (n - 1), 30 * 60 * 1000));
         return text;
       })();
       inflight.set(key, job);
@@ -510,6 +517,7 @@ export function apply(ctx) {
         }
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ queued }));
+        if (queued > 0) log(logger, 'info', 'priority: ' + queued + '/' + names.length + ' al frente de la cola');
       } catch {
         try {
           response.writeHead(400);
