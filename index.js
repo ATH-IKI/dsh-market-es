@@ -223,6 +223,23 @@ const PATCH_PREFIX = '/* dsh-market-es: traduccion ES en loadRegistry';
 const LASTREG_SYM = Symbol.for('dsh-market-es.lastRegistry');
 const ROUTES_SYM = Symbol.for('dsh-market-es.routes');
 
+/* Reconcile que NUNCA tumba al host. Aprenderlo a golpes: reconcileProfile es
+ * async y fuera de runExclusive su rejection llega sin dueño al proceso →
+ * "fatal load failure" y la app se cierra. Aquí se ejecuta dentro de
+ * runExclusive si el servicio lo ofrece, y cualquier rechazo se traga: lo peor
+ * que puede pasar es que la cache del market venza sola en ~10 min. */
+function safeReconcile(ctx) {
+  try {
+    const hmr = ctx.get('hmr');
+    if (!hmr || typeof hmr.reconcileProfile !== 'function') return;
+    const op = () => hmr.reconcileProfile();
+    const p = typeof hmr.runExclusive === 'function' ? hmr.runExclusive(op) : op();
+    Promise.resolve(p).catch(() => {});
+  } catch {
+    /* ni un toggle vale un cierre del harness */
+  }
+}
+
 const PATCH_WRAPPER = `
 ${PATCH_BANNER}
 const __dshmeMemo = new WeakMap();
@@ -464,7 +481,7 @@ export function apply(ctx) {
           // esas caches y la siguiente lectura del Discover ya obedece.
           setTimeout(() => {
             try {
-              ctx.get('hmr')?.reconcileProfile?.();
+              safeReconcile(ctx);
             } catch {
               /* sin hmr: la cache vence sola en ~10 min */
             }
@@ -576,7 +593,7 @@ export function apply(ctx) {
       if (changed) {
         setTimeout(() => {
           try {
-            ctx.get('hmr')?.reconcileProfile?.();
+            safeReconcile(ctx);
           } catch {
             /* sin hmr: próximo arranque natural lo levanta */
           }
