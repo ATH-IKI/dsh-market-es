@@ -1580,6 +1580,109 @@ window.__ModuleLoader__.load({
       }, 1200);
     }
 
+    /* Capa final: traduccion EN EL DOM. El cliente oficial rehidrata las
+     * tarjetas desde su propia cache interna cuando cargan las imagenes y el
+     * ingles revive por vias que ningun parche del servidor toca. El DOM es lo
+     * ultimo que ve la usuaria: aqui sustituimos la descripcion en ingles por
+     * su espanol (y lo que falte pasa al frente de la cola via /describe).
+     * Solo tocamos el nodo cuya texto EMPIEZA exactamente como el ingles que
+     * devolvio el servidor: cero conjeturas, cero riesgo en el resto de la UI. */
+    const domAsked = new Map(); // nombre -> cuando se pregunto por ultima vez
+    const domKnown = new Map(); // nombre -> { en, es } ya resuelto
+    const domOrig = new WeakMap(); // nodo -> su texto original (para el OFF)
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    function cardScopes() {
+      const out = [];
+      const buttons = Array.from(document.querySelectorAll('button')).filter(
+        (b) => /^(Install|Instalar)$/.test((b.textContent || '').trim()) && b.offsetParent !== null,
+      );
+      for (const b of buttons) {
+        let card = null;
+        for (let el = b.parentElement, i = 0; el && i < 6; i++, el = el.parentElement) {
+          if (/card/i.test(typeof el.className === 'string' ? el.className : '')) {
+            card = el;
+            break;
+          }
+        }
+        const scope = card || b.parentElement?.parentElement || b.parentElement;
+        if (!scope) continue;
+        const titleEl = scope.querySelector('h3, h4, [class*="title"], [class*="name"], strong');
+        const raw = ((titleEl && titleEl.textContent) || scope.textContent || '').trim();
+        const name = raw.split('\n')[0].trim().slice(0, 64);
+        if (name.length >= 3) out.push({ scope, name });
+        if (out.length >= 16) break;
+      }
+      return out;
+    }
+    function descNode(scope, text) {
+      const want = norm(text).slice(0, 48);
+      if (want.length < 12) return null;
+      const nodes = scope.querySelectorAll('p, [class*="desc"], [class*="summary"], [class*="subtitle"], div, span');
+      for (const el of nodes) {
+        if (el === scope) continue;
+        if (el.childElementCount > 2) continue;
+        if (el.querySelector('button, img, a, h3, h4, [class*="title"]')) continue;
+        const t = norm(el.textContent);
+        if (t.length >= want.length && t.startsWith(want)) return el;
+      }
+      return null;
+    }
+    function restoreDom() {
+      try {
+        for (const el of Array.from(document.querySelectorAll('[data-dshme-es]'))) {
+          const orig = domOrig.get(el);
+          if (typeof orig === 'string') el.textContent = orig;
+          el.removeAttribute('data-dshme-es');
+        }
+      } catch {
+        /* nada que restaurar */
+      }
+      domKnown.clear();
+      domAsked.clear();
+    }
+    function esDomTranslate() {
+      if (settings.marketAuto === false) {
+        restoreDom();
+        return;
+      }
+      const cards = cardScopes();
+      if (!cards.length) return;
+      const now = Date.now();
+      const need = [];
+      for (const { scope, name } of cards) {
+        const known = domKnown.get(name);
+        if (known) {
+          const target = descNode(scope, known.en);
+          if (!target) continue; // ya esta en ES (o React la pinto distinta)
+          if (!target.hasAttribute('data-dshme-es')) {
+            domOrig.set(target, target.textContent);
+            target.setAttribute('data-dshme-es', '1');
+          }
+          if (norm(target.textContent) !== norm(known.es)) target.textContent = known.es;
+          continue;
+        }
+        const last = domAsked.get(name) || 0;
+        if (now - last < 45000) continue;
+        domAsked.set(name, now);
+        need.push(name);
+      }
+      if (!need.length) return;
+      fetch(api('dsh-market-es/describe'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ names: need }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          const list = Array.isArray(data && data.list) ? data.list : [];
+          for (const e of list) {
+            if (!e || typeof e.n !== 'string' || typeof e.s !== 'string') continue;
+            if (typeof e.t === 'string' && e.t && e.t !== e.s) domKnown.set(e.n, { en: e.s, es: e.t });
+          }
+        })
+        .catch(() => {});
+    }
+
     if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
       new MutationObserver(() => {
         if (esToggleTimer) return;
@@ -1587,10 +1690,12 @@ window.__ModuleLoader__.load({
           esToggleTimer = 0;
           injectEsToggle();
           schedulePriority();
+          esDomTranslate();
         }, 350);
       }).observe(document.documentElement, { childList: true, subtree: true });
       injectEsToggle();
       schedulePriority();
+      esDomTranslate();
       pullEsState();
     }
 

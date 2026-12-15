@@ -290,7 +290,9 @@ export function loadRegistry(region = activeRegion()) {
         const hit = __dshmeMemo.get(r);
         const res = hit ? { out: hit } : __dshmeSync(r);
         if (!hit && res.complete) __dshmeMemo.set(r, res.out);
-        try { G[Symbol.for('dsh-market-es.lastRegistry')] = res.out; } catch {}
+        // El CATALOGO CRUDO (r, no res.out): quien lea esto necesita el ingles
+        // original para poder buscar/convertir, no la copia traducida.
+        try { G[Symbol.for('dsh-market-es.lastRegistry')] = r; } catch {}
         return res.out;
     });
 }
@@ -482,6 +484,22 @@ export function apply(ctx) {
         }
       }
     };
+    const findPlugin = (plugins, want) =>
+      plugins.find((p) => {
+        const n = String(p?.name || '').toLowerCase();
+        if (!n) return false;
+        if (n === want) return true;
+        // El titulo del DOM puede venir truncado o con basura: coincidencia
+        // suelta por prefijo corto. Nombres desconocidos se ignoran sin ruido.
+        const a = want.slice(0, Math.min(want.length, 16));
+        const b = n.slice(0, Math.min(n.length, 16));
+        return (a.length >= 8 && n.startsWith(a)) || (b.length >= 8 && want.startsWith(b));
+      });
+    const srcOf = (p) => {
+      const d = p?.description;
+      const src = typeof d === 'string' ? d : d && typeof d.en === 'string' ? d.en : null;
+      return src && src.length >= 4 ? src : null;
+    };
     const handlePriority = async (request, response) => {
       try {
         if (request.method !== 'POST') {
@@ -500,24 +518,62 @@ export function apply(ctx) {
           if (want.length < 3) continue;
           // El titulo del DOM puede venir truncado o con basura: coincidencia
           // suelta por prefijo corto. Nombres desconocidos se ignoran sin ruido.
-          const hit = plugins.find((p) => {
-            const n = String(p?.name || '').toLowerCase();
-            if (!n) return false;
-            if (n === want) return true;
-            const a = want.slice(0, Math.min(want.length, 16));
-            const b = n.slice(0, Math.min(n.length, 16));
-            return (a.length >= 8 && n.startsWith(a)) || (b.length >= 8 && want.startsWith(b));
-          });
+          const hit = findPlugin(plugins, want);
           if (!hit) continue;
-          const d = hit.description;
-          const src = typeof d === 'string' ? d : d && typeof d.en === 'string' ? d.en : null;
-          if (!src || src.length < 4) continue;
+          const src = srcOf(hit);
+          if (!src) continue;
           queued += 1;
           if (typeof tr === 'function') Promise.resolve(tr(src, true)).catch(() => {});
         }
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ queued }));
         if (queued > 0) log(logger, 'info', 'priority: ' + queued + '/' + names.length + ' al frente de la cola');
+      } catch {
+        try {
+          response.writeHead(400);
+          response.end('bad request');
+        } catch {
+          /* respuesta ya iniciada */
+        }
+      }
+    };
+    const handleDescribe = async (request, response) => {
+      // Capa DOM: el cliente manda nombres visibles y recibe por cada uno el
+      // ingles original (s) y su espanol (t) si ya esta en cache; lo que falta
+      // se manda AL FRENTE de la cola. El cliente oficial rehidrata tarjetas
+      // desde su cache interna al cargar imagenes y revive el ingles por via
+      // nuestra; esta ruta es lo unico que el DOM necesita para curarlo.
+      try {
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' });
+          response.end();
+          return;
+        }
+        const body = JSON.parse((await readBody(request, 8192)) || '{}');
+        const names = Array.isArray(body.names) ? body.names.slice(0, 30) : [];
+        const reg = globalThis[LASTREG_SYM];
+        const tr = globalThis[TRANSLATE_SYM];
+        const peek = globalThis[PEEK_SYM];
+        const plugins = Array.isArray(reg?.plugins) ? reg.plugins : [];
+        const ns = globalThis[STATE_SYM] || state;
+        const list = [];
+        for (const raw of names) {
+          const want = String(raw || '').trim().toLowerCase();
+          if (want.length < 3) continue;
+          const hit = findPlugin(plugins, want);
+          if (!hit) continue;
+          const src = srcOf(hit);
+          if (!src) continue;
+          let t = null;
+          if (ns.enabled !== false) {
+            const es = typeof peek === 'function' ? peek(src) : undefined;
+            if (typeof es === 'string' && es) t = es;
+            else if (typeof tr === 'function') Promise.resolve(tr(src, true)).catch(() => {});
+          }
+          list.push({ n: String(raw).trim(), s: src, t });
+        }
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ list }));
       } catch {
         try {
           response.writeHead(400);
@@ -535,12 +591,13 @@ export function apply(ctx) {
           if (!webServer?.register) return false;
           const offA = webServer.register({ kind: 'exact', path: '/dsh-market-es/settings', handler: handleSettings });
           const offB = webServer.register({ kind: 'exact', path: '/dsh-market-es/priority', handler: handlePriority });
+          const offC = webServer.register({ kind: 'exact', path: '/dsh-market-es/describe', handler: handleDescribe });
           const old = globalThis[ROUTES_SYM];
           if (old && old.timer) clearInterval(old.timer);
           globalThis[ROUTES_SYM] = {
             dispose: () => {
               if (old && old.timer) clearInterval(old.timer);
-              for (const off of [offA, offB]) {
+              for (const off of [offA, offB, offC]) {
                 try {
                   if (typeof off === 'function') off();
                   else if (off && typeof off.dispose === 'function') off.dispose();
@@ -550,7 +607,7 @@ export function apply(ctx) {
               }
             },
           };
-          log(logger, 'info', 'rutas /dsh-market-es/settings y /priority montadas');
+          log(logger, 'info', 'rutas /dsh-market-es/settings, /priority y /describe montadas');
           return true;
         } catch {
           return false;

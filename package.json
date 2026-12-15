@@ -1,6 +1,6 @@
 {
   "name": "dsh-market-es",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "type": "module",
   "description": "Traduce el Plugin Market oficial al español: motor de traducción en el servidor con caché persistente e interruptor «Traductor ES» en la barra del Discover.",
   "license": "MIT",
