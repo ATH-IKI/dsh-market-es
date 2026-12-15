@@ -18,6 +18,14 @@
 // Todo lo que hace el parche ajeno pasa por try/catch: si algo cambia en una
 // versión futura de dshmarket, el ancla no encuentra, avisa por logger y el
 // Market sigue funcionando en inglés (degradación suave, cero riesgo de crash).
+//
+// POST-MORTEM 14/12 (v2.0.1): al entrar el catálogo completo (15.7k plugins),
+// el wrapper disparaba la traducción de TODOS los fallos de caché a la vez y
+// la avalancha saturó el gateway del harness (RAM 1.2 GB, session/cancel
+// «Failed to fetch», loading eterno). La cota vive ahora en translate():
+// semáforo FIFO de 2 en vuelo con ≥1.5 s entre arranques (≤40/min), en orden
+// de catálogo — lo que el usuario ve se traduce primero y el resto gotea de
+// fondo — más 30 min de backoff por texto fallido. registry.js NO cambia.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, renameSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -59,31 +67,75 @@ function readJsonSafe(file, fallback) {
   }
 }
 
+// Escritura aplazada 15 s con el OBJETO vivo: el JSON.stringify (caché de
+// cientos de KB) se hace una sola vez en el flush. Antes se serializaba por
+// cada traducción programada: puro GC en el proceso principal durante la ola.
 let flushTimer = 0;
+let pendingFile = null;
+let pendingValue = null;
 function scheduleWrite(file, value) {
+  pendingFile = file;
+  pendingValue = value;
   if (flushTimer) return;
   flushTimer = setTimeout(() => {
     flushTimer = 0;
+    const f = pendingFile;
+    const v = pendingValue;
+    pendingFile = null;
+    pendingValue = null;
+    if (!f) return;
     try {
       mkdirSync(DATA_DIR, { recursive: true });
-      writeFileSync(file + '.tmp', value, 'utf8');
-      renameSync(file + '.tmp', file);
+      writeFileSync(f + '.tmp', typeof v === 'string' ? v : JSON.stringify(v), 'utf8');
+      renameSync(f + '.tmp', f);
     } catch {
       /* sin disco no hay dónde persistir */
     }
-  }, 4000);
+  }, 15000);
   if (typeof flushTimer.unref === 'function') flushTimer.unref();
 }
 
 /* ------------------------------- traductor -------------------------------- */
 
-function makeTranslate(ctx, state, cache, logger) {
+function makeTranslate(ctx, state, cache, logger, opts = {}) {
+  // VÁLVULA ANTIAVALANCHA: el wrapper puede disparar miles de traducciones de
+  // golpe; aquí se convierten en goteo. Semáforo FIFO de `maxActive` trabajos
+  // de red en vuelo con `minGapMs` mínimo entre arranques (por defecto: 2 en
+  // vuelo y ≥1.5 s → ≤40/min ≈ 2,400/h). La cola respeta el orden de llegada
+  // = orden del catálogo = lo que el usuario ve primero; el resto se drena
+  // solo, de fondo. Fallidos: backoff failTtlMs (no re-tormenta por lectura).
+  const maxActive = Number.isFinite(opts.maxActive) ? opts.maxActive : 2;
+  const minGapMs = Number.isFinite(opts.minGapMs) ? opts.minGapMs : 1500;
+  const failTtlMs = Number.isFinite(opts.failTtlMs) ? opts.failTtlMs : 30 * 60 * 1000;
+  const noGtx = opts.noGtx === true; // self-test: cero red real
+  const failed = new Map(); // clave -> timestamp del próximo reintento permitido
+  let active = 0;
+  let lastStart = 0;
+  const waiters = [];
+  const nap = (ms) =>
+    new Promise((r) => {
+      const t = setTimeout(r, ms);
+      if (typeof t.unref === 'function') t.unref();
+    });
+  async function gate() {
+    while (active >= maxActive) await new Promise((r) => waiters.push(r));
+    active += 1;
+    const wait = minGapMs - (Date.now() - lastStart);
+    if (wait > 0) await nap(wait);
+    lastStart = Date.now();
+  }
+  function release() {
+    active -= 1;
+    const next = waiters.shift();
+    if (next) next();
+  }
+
   // Publicador de resultados: escribe la caché y avisa al parche (si el
   // catálogo ya fue servido, la siguiente lectura lo verá).
   const remember = (src, out) => {
     if (typeof out === 'string' && out !== src) {
       cache['es:' + hash32(src)] = out;
-      scheduleWrite(CACHE_FILE, JSON.stringify(cache));
+      scheduleWrite(CACHE_FILE, cache);
     }
     return out;
   };
@@ -126,10 +178,25 @@ function makeTranslate(ctx, state, cache, logger) {
       const key = 'es:' + hash32(src);
       if (typeof cache[key] === 'string') return cache[key];
       if (inflight.has(key)) return inflight.get(key);
+      // Backoff: un texto que ya falló no se reintenta en failTtlMs. Antes,
+      // cada lectura del catálogo rearmaba la tormenta de los mismos fallidos.
+      const retryAt = failed.get(key);
+      if (retryAt && Date.now() < retryAt) return text;
       const job = (async () => {
-        const out = (await viaService(src)) ?? (await viaGtx(src));
+        await gate();
+        let out = null;
+        try {
+          out = (await viaService(src)) ?? (noGtx ? null : await viaGtx(src));
+        } finally {
+          release();
+        }
         inflight.delete(key);
-        return out ? remember(src, out) : text;
+        if (out) {
+          failed.delete(key);
+          return remember(src, out);
+        }
+        failed.set(key, Date.now() + failTtlMs);
+        return text;
       })();
       inflight.set(key, job);
       return await job;
@@ -434,4 +501,4 @@ export function apply(ctx) {
 export const name = 'dsh-market-es';
 
 // Superficie de pruebas (el loader de cordis ignora estos extras).
-export const __test = { ANCHOR, PATCH_WRAPPER, ensureRegistryPatch, hash32 };
+export const __test = { ANCHOR, PATCH_WRAPPER, ensureRegistryPatch, hash32, makeTranslate };

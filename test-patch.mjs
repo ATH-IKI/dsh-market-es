@@ -63,6 +63,54 @@ globalThis[Symbol.for('dsh-market-es.state')].enabled = true;
 const rBack = await m.loadRegistry();
 console.log('toggle ON de vuelta (memo):', String(rBack.plugins[0].description.en).startsWith('[ES]') ? 'OK' : '*** ROTO ***');
 
+/* ---- v2.0.1: válvula antiavalancha en makeTranslate (cero red real) ---- */
+{
+  const { makeTranslate, hash32 } = __test;
+  const cache = { ['es:' + hash32('cached text')]: 'texto en español' };
+  const state = { enabled: true };
+  let calls = 0;
+  let activeCalls = 0;
+  let maxActiveCalls = 0;
+  const ctx = {
+    get: () => ({
+      resolve: (spec) => spec,
+      translate: async (spec) => {
+        calls += 1;
+        activeCalls += 1;
+        maxActiveCalls = Math.max(maxActiveCalls, activeCalls);
+        await new Promise((r) => setTimeout(r, 20));
+        activeCalls -= 1;
+        if (String(spec.text).includes('boom')) throw new Error('red caída');
+        return '[ES] ' + spec.text;
+      },
+    }),
+  };
+  const tr = makeTranslate(ctx, state, cache, null, {
+    maxActive: 2,
+    minGapMs: 10,
+    failTtlMs: 60000,
+    noGtx: true,
+  });
+
+  const hit = await tr('cached text');
+  console.log('caché hit sin tocar red:', hit === 'texto en español' && calls === 0 ? 'OK' : '*** ROTO ***');
+
+  const many = await Promise.all(Array.from({ length: 10 }, (_, i) => tr('text number ' + i)));
+  const okMany = many.every((out, i) => out === '[ES] text number ' + i);
+  console.log(
+    'avalancha 10 → todas salen con ≤2 en vuelo:',
+    okMany && maxActiveCalls <= 2 ? 'OK (máx ' + maxActiveCalls + ')' : '*** ROTO (máx ' + maxActiveCalls + ') ***',
+  );
+
+  const f1 = await tr('this will boom');
+  const callsAfterFirstFail = calls;
+  const f2 = await tr('this will boom');
+  console.log(
+    'fallo → inglés + backoff (no reintenta):',
+    f1 === 'this will boom' && f2 === 'this will boom' && calls === callsAfterFirstFail ? 'OK' : '*** ROTO ***',
+  );
+}
+
 try {
   unlinkSync('.tmp-registry-patched.mjs');
   unlinkSync('.tmp-mock-wrap.mjs');
