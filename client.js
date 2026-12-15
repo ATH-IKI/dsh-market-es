@@ -1627,6 +1627,17 @@ window.__ModuleLoader__.load({
       }
       return null;
     }
+    function guessDesc(scope) {
+      const nodes = scope.querySelectorAll('p, [class*="desc"], [class*="summary"], [class*="subtitle"], div, span');
+      for (const el of nodes) {
+        if (el === scope) continue;
+        if (el.childElementCount > 2) continue;
+        if (el.querySelector('button, img, a, h3, h4, [class*="title"]')) continue;
+        const t = norm(el.textContent);
+        if (t.length >= 60 && t.length <= 1200) return t;
+      }
+      return '';
+    }
     function restoreDom() {
       try {
         for (const el of Array.from(document.querySelectorAll('[data-dshme-es]'))) {
@@ -1649,10 +1660,12 @@ window.__ModuleLoader__.load({
       if (!cards.length) return;
       const now = Date.now();
       const need = [];
+      const texts = [];
+      const matchFor = new Map(); // nombre -> texto que la tarjeta muestra hoy
       for (const { scope, name } of cards) {
         const known = domKnown.get(name);
         if (known) {
-          const target = descNode(scope, known.en);
+          const target = descNode(scope, known.match);
           if (!target) continue; // ya esta en ES (o React la pinto distinta)
           if (!target.hasAttribute('data-dshme-es')) {
             domOrig.set(target, target.textContent);
@@ -1665,19 +1678,28 @@ window.__ModuleLoader__.load({
         if (now - last < 45000) continue;
         domAsked.set(name, now);
         need.push(name);
+        // y mandanos tambien lo que la tarjeta muestra: si el cliente oficial
+        // la rehidrato con una descripcion vieja, el servidor casa por contenido
+        const guess = guessDesc(scope);
+        if (guess) {
+          texts.push({ n: name, x: guess.slice(0, 160) });
+          matchFor.set(name, guess);
+        }
       }
-      if (!need.length) return;
+      if (!need.length && !texts.length) return;
       fetch(api('dsh-market-es/describe'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ names: need }),
+        body: JSON.stringify({ names: need, texts }),
       })
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           const list = Array.isArray(data && data.list) ? data.list : [];
           for (const e of list) {
             if (!e || typeof e.n !== 'string' || typeof e.s !== 'string') continue;
-            if (typeof e.t === 'string' && e.t && e.t !== e.s) domKnown.set(e.n, { en: e.s, es: e.t });
+            if (typeof e.t === 'string' && e.t && e.t !== e.s) {
+              domKnown.set(e.n, { match: matchFor.get(e.n) || e.s, es: e.t });
+            }
           }
         })
         .catch(() => {});

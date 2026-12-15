@@ -510,6 +510,22 @@ export function apply(ctx) {
         const b = n.slice(0, Math.min(n.length, 16));
         return (a.length >= 8 && n.startsWith(a)) || (b.length >= 8 && want.startsWith(b));
       });
+    const findPluginBySrc = (plugins, text) => {
+      // Variante por CONTENIDO: el cliente oficial rehidrata descripciones
+      // Viejas desde su cache interna (dsh-pet: catalogo nuevo ya traducido,
+      // tarjeta con la descripcion anterior) — por nombre nunca casarian.
+      // Umbral alto (96 chars normalizados) porque cada traduccion se guarda
+      // con el hash del original: un falso positivo daria una traduccion
+      // erronea permanente en la caché.
+      const a = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (a.length < 96) return null;
+      return plugins.find((p) => {
+        const s = srcOf(p);
+        if (!s) return false;
+        const b = s.replace(/\s+/g, ' ').trim().slice(0, 120);
+        return a === b || a.startsWith(b) || b.startsWith(a);
+      }) || null;
+    };
     const srcOf = (p) => {
       const d = p?.description;
       const src = typeof d === 'string' ? d : d && typeof d.en === 'string' ? d.en : null;
@@ -564,19 +580,43 @@ export function apply(ctx) {
           response.end();
           return;
         }
-        const body = JSON.parse((await readBody(request, 8192)) || '{}');
+        const body = JSON.parse((await readBody(request, 16384)) || '{}');
         const names = Array.isArray(body.names) ? body.names.slice(0, 30) : [];
+        const texts = Array.isArray(body.texts) ? body.texts.slice(0, 30) : [];
         const reg = globalThis[LASTREG_SYM];
         const tr = globalThis[TRANSLATE_SYM];
         const peek = globalThis[PEEK_SYM];
         const plugins = Array.isArray(reg?.plugins) ? reg.plugins : [];
         const ns = globalThis[STATE_SYM] || state;
-        const list = [];
+        // El nombre primero; si el cliente trae ademas el TEXTO que la tarjeta
+        // muestra hoy (rehidratacion con descripcion vieja), se busca por
+        // contenido: asi «dsh-pet» obtiene la traduccion de la descripcion
+        // antigua, que el cacheo del cliente muestra y el catalogo nuevo ya no.
+        const asked = new Set();
+        const asks = [];
         for (const raw of names) {
           const want = String(raw || '').trim().toLowerCase();
-          if (want.length < 3) continue;
+          if (want.length < 3 || asked.has(want)) continue;
           const hit = findPlugin(plugins, want);
-          if (!hit) continue;
+          // Solo se marca como preguntado si HUBO hit: los nombres sin hit dejan
+          // paso libre al sondeo por contenido (findPluginBySrc) mas abajo.
+          if (hit) {
+            asked.add(want);
+            asks.push({ n: String(raw).trim(), hit });
+          }
+        }
+        for (const e of texts) {
+          const rawN = String((e && e.n) || '').trim();
+          const want = rawN.toLowerCase();
+          if (asked.has(want)) continue;
+          if (want.length >= 3) asked.add(want);
+          const x = String((e && e.x) || '');
+          const hit = findPlugin(plugins, want) || findPluginBySrc(plugins, x);
+          if (hit) asks.push({ n: rawN || String(hit.name || ''), hit });
+        }
+        const list = [];
+        for (const a of asks) {
+          const hit = a.hit;
           const src = srcOf(hit);
           if (!src) continue;
           let t = null;
@@ -585,7 +625,7 @@ export function apply(ctx) {
             if (typeof es === 'string' && es) t = es;
             else if (typeof tr === 'function') Promise.resolve(tr(src, true)).catch(() => {});
           }
-          list.push({ n: String(raw).trim(), s: src, t });
+          list.push({ n: a.n, s: src, t });
         }
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ list }));
