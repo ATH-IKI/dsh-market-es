@@ -1,5 +1,437 @@
-// Host: ninguna lógica. La función completa vive en la mitad de cliente
-// (client.js), que registra la pestaña «Market en español» en la página
-// Plugins. Este módulo existe solo para que la fila del parche tenga qué
-// cargar; ctx.effect no se usa aquí porque no se registran recursos.
-export function apply() {}
+// dsh-market-es — mitad Host (servidor).
+// Traduce al español las descripciones del Plugin Market oficial ANTES de que
+// el catálogo salga del servidor, cubriendo desktop (RPC) y web (HTTP) por el
+// único cuello de botella real: loadRegistry() en dshmarket/lib/registry.js.
+//
+// Mecanismo (v2.0.0):
+//  1. Al montar, registra la función de traducción y el estado del toggle en
+//     globalThis bajo símbolos registrados (Symbol.for), que sobreviven al HMR.
+//  2. Registra /dsh-market-es/settings (GET/POST) para que el toggle del
+//     cliente encienda/apague la traducción y persista en disco.
+//  3. Aplica un parche mínimo y anclado por TEXTO a registry.js: renombrar
+//     loadRegistry → loadRegistryBase y añadir una envoltura memoizada con
+//     WeakMap (identidad estable: sin eso el paginador del cliente da 409).
+//     El parche NUNCA muta el objeto original (la caché servida lo persistiría).
+//  4. Calienta la caché en segundo plano al arrancar, y pide reconcile por HMR
+//     para que el módulo parcheado entre sin reiniciar.
+//
+// Todo lo que hace el parche ajeno pasa por try/catch: si algo cambia en una
+// versión futura de dshmarket, el ancla no encuentra, avisa por logger y el
+// Market sigue funcionando en inglés (degradación suave, cero riesgo de crash).
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, renameSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const DATA_DIR = path.join(homedir(), '.dsh', 'dsh-market-es');
+const CACHE_FILE = path.join(DATA_DIR, 'cache.json');
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const STATE_SYM = Symbol.for('dsh-market-es.state');
+const TRANSLATE_SYM = Symbol.for('dsh-market-es.translate');
+const PEEK_SYM = Symbol.for('dsh-market-es.peek');
+const CATALOG_URL = 'https://awesome-dsh-plugin.com/plugins.json';
+const WARM_CAP = 300; // máx. traducciones en frío por arranque (evita atrapar rate-limits)
+const WARM_CONCURRENCY = 3;
+
+/* --------------------------- utilidades mínimas --------------------------- */
+
+function log(logger, level, msg, ...args) {
+  try {
+    logger?.[level]?.('[market-es] ' + msg, ...args);
+  } catch {
+    /* el logger es un bonus */
+  }
+}
+
+function hash32(text) {
+  let h = 5381;
+  for (let i = 0; i < text.length; i += 1) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+function readJsonSafe(file, fallback) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+let flushTimer = 0;
+function scheduleWrite(file, value) {
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = 0;
+    try {
+      mkdirSync(DATA_DIR, { recursive: true });
+      writeFileSync(file + '.tmp', value, 'utf8');
+      renameSync(file + '.tmp', file);
+    } catch {
+      /* sin disco no hay dónde persistir */
+    }
+  }, 4000);
+  if (typeof flushTimer.unref === 'function') flushTimer.unref();
+}
+
+/* ------------------------------- traductor -------------------------------- */
+
+function makeTranslate(ctx, state, cache, logger) {
+  // Publicador de resultados: escribe la caché y avisa al parche (si el
+  // catálogo ya fue servido, la siguiente lectura lo verá).
+  const remember = (src, out) => {
+    if (typeof out === 'string' && out !== src) {
+      cache['es:' + hash32(src)] = out;
+      scheduleWrite(CACHE_FILE, JSON.stringify(cache));
+    }
+    return out;
+  };
+
+  async function viaService(text) {
+    const translator = ctx.get('translator');
+    if (!translator?.resolve || !translator?.translate) return null;
+    try {
+      const spec = translator.resolve({ text, targetLanguage: 'es' });
+      const out = await translator.translate(spec);
+      return typeof out === 'string' && out.trim() ? out : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function viaGtx(text) {
+    try {
+      const url =
+        'https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=es&dt=t&q=' +
+        encodeURIComponent(text.slice(0, 1500));
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const parts = Array.isArray(data?.[0]) ? data[0] : [];
+      const out = parts.map((part) => (Array.isArray(part) && typeof part[0] === 'string' ? part[0] : '')).join('');
+      return out.trim() ? out : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const inflight = new Map();
+
+  return async function translate(text) {
+    try {
+      if (state.enabled === false) return text;
+      const src = String(text || '').trim();
+      if (!src || src.length < 4) return text;
+      const key = 'es:' + hash32(src);
+      if (typeof cache[key] === 'string') return cache[key];
+      if (inflight.has(key)) return inflight.get(key);
+      const job = (async () => {
+        const out = (await viaService(src)) ?? (await viaGtx(src));
+        inflight.delete(key);
+        return out ? remember(src, out) : text;
+      })();
+      inflight.set(key, job);
+      return await job;
+    } catch {
+      return text;
+    }
+  };
+}
+
+/* ----------------------- parche a dshmarket/registry.js ------------------- */
+
+// Envoltura que se inserta en registry.js. Usa SOLO identificadores propios
+// (__dshme*) y llama a los símbolos de globalThis: cero acoplamiento con el
+// resto del módulo. La memo WeakMap preserva la identidad de objeto que el
+// paginador del cliente exige (routes.js compara registry por ===).
+const PATCH_BANNER = '/* dsh-market-es: traduccion ES en loadRegistry (cache-first, memo WeakMap; no muta el original) */';
+
+const PATCH_WRAPPER = `
+${PATCH_BANNER}
+const __dshmeMemo = new WeakMap();
+function __dshmePeek(src) {
+    try {
+        const f = globalThis[Symbol.for('dsh-market-es.peek')];
+        return typeof f === 'function' ? f(src) : undefined;
+    }
+    catch { return undefined; }
+}
+function __dshmeFire(src) {
+    try {
+        const tr = globalThis[Symbol.for('dsh-market-es.translate')];
+        if (typeof tr === 'function') Promise.resolve(tr(src)).catch(() => {});
+    }
+    catch { /* sin host a la escucha */ }
+}
+// Sincronica y sin esperas: si algo no está en la caché se dispara su
+// traducción al fondo y esta lectura pasa en inglés (cero latencia en el
+// primer byte); la siguiente lectura ya la verá en español. Solo se memoiza
+// un paso COMPLETO — uno incompleto debe poder reformarse al crecer la caché.
+function __dshmeSync(r) {
+    try {
+        const list = Array.isArray(r?.plugins) ? r.plugins : null;
+        if (!list) return { out: r, complete: true };
+        let pending = 0;
+        let touched = false;
+        const plugins = list.map((p) => {
+            try {
+                const d = p?.description;
+                const src = typeof d === 'string' ? d : d && typeof d === 'object' && typeof d.en === 'string' ? d.en : null;
+                if (!src || src.length < 4) return p;
+                const es = __dshmePeek(src);
+                if (typeof es !== 'string' || !es) {
+                    pending += 1;
+                    __dshmeFire(src);
+                    return p;
+                }
+                if (es === src) return p;
+                touched = true;
+                const description = typeof d === 'string' ? { en: es, es } : { ...d, es, en: es };
+                return { ...p, description };
+            }
+            catch { return p; }
+        });
+        if (!touched && pending === 0) return { out: r, complete: true };
+        return { out: { ...r, plugins }, complete: pending === 0 };
+    }
+    catch { return { out: r, complete: true }; }
+}
+export function loadRegistry(region = activeRegion()) {
+    return Promise.resolve(loadRegistryBase(region)).then((r) => {
+        // Puerta SIEMPRE antes del memo: si el toggle está OFF se devuelve el
+        // inglés original aunque exista una traducción memoizada.
+        const G = globalThis;
+        const ns = G[Symbol.for('dsh-market-es.state')];
+        if (!ns || ns.enabled === false) return r;
+        const hit = __dshmeMemo.get(r);
+        if (hit) return hit;
+        const res = __dshmeSync(r);
+        if (res.complete) __dshmeMemo.set(r, res.out);
+        return res.out;
+    });
+}
+`;
+
+const ANCHOR = 'export function loadRegistry(region = activeRegion()) {';
+
+function resolveRegistryJs(logger) {
+  const candidates = [];
+  try {
+    const pkg = fileURLToPath(import.meta.resolve('dshmarket/package.json'));
+    candidates.push(path.join(path.dirname(pkg), 'lib', 'registry.js'));
+  } catch {
+    /* resuelto relativo al plugin: puede fallar si el layout cambia */
+  }
+  const profileDir = process.env.DSH_PROFILE_DIR;
+  if (profileDir) candidates.push(path.join(profileDir, 'node_modules', 'dshmarket', 'lib', 'registry.js'));
+  try {
+    // Último recurso: desde ESTE archivo (.dsh/profiles/<p>/node_modules/
+    // dsh-market-es/index.js) subir a node_modules y cruzar de paquete.
+    const own = fileURLToPath(import.meta.url);
+    candidates.push(path.join(path.dirname(path.dirname(own)), 'dshmarket', 'lib', 'registry.js'));
+  } catch {
+    /* rutas imposibles: queda el aviso */
+  }
+  for (const c of candidates) {
+    if (c && existsSync(c)) return c;
+  }
+  log(logger, 'warn', 'no encuentro dshmarket/lib/registry.js — Market en inglés por ahora');
+  return null;
+}
+
+function childNodeCheck(file, logger) {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(process.execPath, ['--check', file], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        stdio: 'ignore',
+      });
+      const timer = setTimeout(() => {
+        child.kill();
+        resolve(false);
+      }, 8000).unref?.();
+      child.on('exit', (code) => {
+        clearTimeout(timer);
+        resolve(code === 0);
+      });
+      child.on('error', () => {
+        clearTimeout(timer);
+        resolve(false);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function ensureRegistryPatch(logger) {
+  const file = resolveRegistryJs(logger);
+  if (!file) return false;
+  let source;
+  try {
+    source = readFileSync(file, 'utf8');
+  } catch {
+    return false;
+  }
+  if (source.includes('__dshmeMemo')) return true; // ya parcheado
+  const at = source.indexOf(ANCHOR);
+  if (at < 0) {
+    log(logger, 'warn', 'dshmarket cambió loadRegistry de sitio — parche en pausa (Market en inglés, cero riesgo)');
+    return false;
+  }
+  const patched =
+    source.slice(0, at) + 'function loadRegistryBase(region = activeRegion()) {' + source.slice(at + ANCHOR.length) + PATCH_WRAPPER;
+  // El temporal acaba en .mjs: `node --check` decide el formato por extensión.
+  const tmp = file + '.dshme-tmp.mjs';
+  const backup = file + '.dshme-orig';
+  try {
+    if (!existsSync(backup)) copyFileSync(file, backup);
+    writeFileSync(tmp, patched, 'utf8');
+    if (!(await childNodeCheck(tmp, logger))) {
+      unlinkSync(tmp);
+      log(logger, 'error', 'el parche no pasó --check — descarto (Market en inglés, cero riesgo)');
+      return false;
+    }
+    renameSync(tmp, file);
+    log(logger, 'info', 'parche aplicado a registry.js (backup .dshme-orig) — pidiendo recarga HMR');
+    return true;
+  } catch (error) {
+    log(logger, 'error', 'parche falló', error?.message ?? error);
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {}
+    return false;
+  }
+}
+
+/* ------------------------------- plugin ----------------------------------- */
+
+export function apply(ctx) {
+  ctx.effect(() => {
+    const logger = ctx.get('logger');
+    try {
+      mkdirSync(DATA_DIR, { recursive: true });
+    } catch {
+      /* sin disco: todo en memoria */
+    }
+
+    const cache = readJsonSafe(CACHE_FILE, {});
+    const state = readJsonSafe(STATE_FILE, { enabled: true });
+    if (typeof state.enabled !== 'boolean') state.enabled = true;
+
+    globalThis[STATE_SYM] = state;
+    globalThis[TRANSLATE_SYM] = makeTranslate(ctx, state, cache, logger);
+    // Sonda sincrónica para el parche: ¿existe ya la traducción de este texto?
+    globalThis[PEEK_SYM] = (text) => {
+      try {
+        const v = cache['es:' + hash32(String(text ?? '').trim())];
+        return typeof v === 'string' ? v : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    // Ruta propia del toggle: el cliente POSTea {enabled}; persiste y al instante
+    // el wrapper server-side obedece (mismo objeto en memoria).
+    const webServer = ctx.get('webServer');
+    const disposeRoute =
+      webServer?.register?.({
+        kind: 'exact',
+        path: '/dsh-market-es/settings',
+        handler: async (request, response) => {
+          try {
+            if (request.method === 'GET') {
+              response.writeHead(200, { 'content-type': 'application/json' });
+              response.end(JSON.stringify({ enabled: state.enabled !== false }));
+              return;
+            }
+            const chunks = [];
+            let size = 0;
+            for await (const chunk of request) {
+              size += chunk.length;
+              if (size > 4096) break;
+              chunks.push(chunk);
+            }
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            if (typeof body.enabled === 'boolean') {
+              state.enabled = body.enabled;
+              scheduleWrite(STATE_FILE, JSON.stringify(state));
+            }
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({ enabled: state.enabled }));
+          } catch {
+            try {
+              response.writeHead(400);
+              response.end('bad request');
+            } catch {
+              /* respuesta ya iniciada */
+            }
+          }
+        },
+      }) ?? null;
+
+    // El parche entra en segundo plano (leer/escribir/validar no deben bloquear
+    // el montaje). Si se aplicó, un reconcile HMR lo estrena sin reiniciar.
+    (async () => {
+      let changed = false;
+      try {
+        changed = await ensureRegistryPatch(logger);
+      } catch {
+        /* degradación suave: Market en inglés */
+      }
+      if (changed) {
+        setTimeout(() => {
+          try {
+            ctx.get('hmr')?.reconcileProfile?.();
+          } catch {
+            /* sin hmr: próximo arranque natural lo levanta */
+          }
+        }, 1500).unref?.();
+      }
+    })();
+
+    // Calentamiento en segundo plano: el catálogo público → caché ES. Así el
+    // Discover sale en español desde la primera lectura, sin atragantar la
+    // primera petición.
+    if (state.enabled !== false) {
+      setTimeout(() => {
+        (async () => {
+          try {
+            const res = await fetch(CATALOG_URL, { signal: AbortSignal.timeout(12000) });
+            if (!res.ok) return;
+            const data = await res.json();
+            const texts = [];
+            for (const p of Array.isArray(data?.plugins) ? data.plugins : []) {
+              const d = p?.description;
+              const src = typeof d === 'string' ? d : d && typeof d.en === 'string' ? d.en : null;
+              if (src && src.length >= 4 && !('es:' + hash32(String(src).trim()) in cache)) texts.push(src);
+              if (texts.length >= WARM_CAP) break;
+            }
+            let i = 0;
+            const tr = globalThis[TRANSLATE_SYM];
+            const worker = async () => {
+              while (i < texts.length) {
+                const text = texts[i++];
+                await tr(text).catch(() => {});
+              }
+            };
+            await Promise.all(Array.from({ length: Math.min(WARM_CONCURRENCY, texts.length) }, worker));
+          } catch {
+            /* sin internet: se calienta bajo demanda */
+          }
+        })();
+      }, 8000).unref?.();
+    }
+
+    return () => {
+      if (typeof disposeRoute === 'function') disposeRoute();
+      // NO borro los símbolos: el módulo parcheado puede vivir un reconcile más.
+    };
+  });
+}
+
+export const name = 'dsh-market-es';
+
+// Superficie de pruebas (el loader de cordis ignora estos extras).
+export const __test = { ANCHOR, PATCH_WRAPPER, ensureRegistryPatch, hash32 };

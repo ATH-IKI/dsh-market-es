@@ -1284,7 +1284,7 @@ window.__ModuleLoader__.load({
      * ------------------------------------------------------------------ */
 
     const AUTO_RE = /\/dsh-market\/registry\b/;
-    const AUTO_CAP = 80; // máximo de descripciones nuevas por respuesta
+    const AUTO_CAP = 250; // máximo de descripciones nuevas por respuesta
     let autoTransCount = 0; // entradas servidas en español (para el estado)
 
     async function autoTranslateCatalog(data) {
@@ -1310,6 +1310,7 @@ window.__ModuleLoader__.load({
             const key = 'es:' + hash32(base);
             if (typeof cache[key] === 'string') {
               desc.es = cache[key];
+              desc.en = cache[key]; // el market oficial fuerza lang="en": sin esto jamás muestra el español
               changed++;
             } else {
               todo.add(base);
@@ -1368,6 +1369,7 @@ window.__ModuleLoader__.load({
           if (tr) {
             for (const desc of descs) {
               desc.es = tr;
+              desc.en = tr; // idem: el oficial lee .en aunque la app esté en español
               changed++;
             }
           }
@@ -1376,34 +1378,13 @@ window.__ModuleLoader__.load({
       return changed;
     }
 
-    (function installMarketAutoTranslate() {
-      if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
-      const originalFetch = window.fetch.bind(window);
-      window.fetch = async function patchedFetch(input, init) {
-        const res = await originalFetch(input, init);
-        try {
-          if (settings.marketAuto === false || settings.engine === 'off') return res;
-          const url = typeof input === 'string' ? input : input && input.url ? String(input.url) : '';
-          if (!AUTO_RE.test(url)) return res;
-          if (!res.ok || res.status !== 200) return res;
-          const ct = (res.headers && res.headers.get('content-type')) || '';
-          if (!/json/i.test(ct)) return res;
-          const text = await res.clone().text();
-          if (text.length < 48 || text.length > 6 * 1024 * 1024) return res;
-          const data = JSON.parse(text);
-          const n = await autoTranslateCatalog(data);
-          if (!n) return res;
-          autoTransCount += n;
-          const headers = new Headers();
-          res.headers.forEach((value, key) => {
-            if (key !== 'content-length' && key !== 'content-encoding') headers.set(key, value);
-          });
-          return new Response(JSON.stringify(data), { status: 200, statusText: res.statusText, headers });
-        } catch {
-          return res; // el mercado nunca debe romperse por nuestra culpa
-        }
-      };
-     })();
+    // (v2.0.0) El envoltorio de window.fetch que vivía aquí queda retirado: la
+    // traducción ahora la hace el SERVIDOR. El host dsh-market-es parcha
+    // loadRegistry() dentro de dshmarket y el catálogo oficial ya sale en
+    // español por HTTP para desktop y web por igual (medimos que desktop ni
+    // siquiera pasa por window.fetch). Envolver fetch aquí solo re-traducía
+    // textos que ya venían en español. El interruptor «Traductor ES» ahora
+    // manda su estado al servidor por POST /dsh-market-es/settings.
 
     /* ------------------------------------------------------------------ *
      * Interruptor «Traductor ES» junto al de «AI search» del Discover
@@ -1414,8 +1395,54 @@ window.__ModuleLoader__.load({
 
     let esToggleTimer = 0;
 
+    /* Desde v2.0.0 el interruptor NO traduce nada: quien traduce es el host
+     * (parche server-side sobre loadRegistry). El click avisa al servidor por
+     * /dsh-market-es/settings, y al abrir la app se lee el estado real del
+     * servidor una vez — él es la verdad, porque es quien obedece. */
+    function pushEsState() {
+      try {
+        fetch(api('dsh-market-es/settings'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: settings.marketAuto !== false }),
+        }).catch(() => {});
+      } catch {
+        /* sin host a la escucha: el interruptor al menos pinta el estado local */
+      }
+    }
+
+    let esPulled = false;
+    function pullEsState() {
+      if (esPulled) return;
+      esPulled = true;
+      try {
+        fetch(api('dsh-market-es/settings'), { headers: { accept: 'application/json' } })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data) => {
+            if (!data || typeof data.enabled !== 'boolean') return;
+            if (settings.marketAuto === data.enabled) return;
+            settings.marketAuto = data.enabled; // el servidor manda: es quien traduce
+            saveSettings();
+            const node = document.querySelector('[data-dshme-es-toggle]');
+            if (node) {
+              node.remove(); // y que el observador lo reconstruya con el estado nuevo
+              injectEsToggle();
+            }
+          })
+          .catch(() => {});
+      } catch {
+        /* GET no disponible: se queda con el valor local */
+      }
+    }
+
     function buildEsToggle(aiGroup) {
-      const first = aiGroup.classList.length ? aiGroup.classList[0] : '';
+      let first = '';
+      for (const c of aiGroup.classList) {
+        if (c.includes('aiGroup')) {
+          first = c;
+          break;
+        }
+      }
       const at = first.indexOf('aiGroup');
       if (!first || at < 0) return null;
       const p = first.slice(0, at); // prefijo del módulo CSS, p. ej. «nUhMVa_»
@@ -1442,6 +1469,7 @@ window.__ModuleLoader__.load({
         settings.marketAuto = settings.marketAuto === false; // era false → true
         saveSettings();
         paint();
+        pushEsState(); // y que el servidor obedezca desde la siguiente lectura
       });
       const knob = document.createElement('span');
       knob.className = p + 'switchKnob';
@@ -1454,7 +1482,16 @@ window.__ModuleLoader__.load({
     function injectEsToggle() {
       try {
         if (document.querySelector('[data-dshme-es-toggle]')) return;
-        const group = document.querySelector('[class*="aiGroup"]');
+        // primer aiGroup VISIBLE (hay ocultos en otras pestañas del panel)
+        const groups = document.querySelectorAll('[class*="aiGroup"]');
+        let group = null;
+        for (const g of groups) {
+          if (g.offsetParent !== null) {
+            group = g;
+            break;
+          }
+        }
+        if (!group) group = groups[0] || null;
         if (!group || !group.parentNode) return;
         const node = buildEsToggle(group);
         if (node) group.parentNode.insertBefore(node, group.nextSibling);
@@ -1472,7 +1509,9 @@ window.__ModuleLoader__.load({
         }, 350);
       }).observe(document.documentElement, { childList: true, subtree: true });
       injectEsToggle();
+      pullEsState();
     }
+
 
     /* ------------------------------------------------------------------ *
      * Registro
@@ -1500,22 +1539,6 @@ window.__ModuleLoader__.load({
             return typeof off === 'function' ? off : () => {};
           });
 
-        register('plugins.tab', { id: NS, order: 10, label: () => t('tab.label'), locale: NS, inject: () => ({ t }) }, (props) =>
-          h(MarketEsTab, Object.assign({ t }, props)),
-        );
-        register('shell.overlay', { id: NS + '.overlay', label: () => 'Market en español' }, () => h(Overlay, null));
-
-        /* Panel propio con entrada en la barra lateral: acceso directo a un clic,
-         * sin depender de encontrar la pestaña dentro de la página Plugins.
-         * El wrapper da altura completa y scroll: el host no lo pone por nosotros. */
-        register('main', { key: NS }, (props) =>
-          h(
-            'div',
-            { style: { height: '100%', overflowY: 'auto', overflowX: 'hidden', boxSizing: 'border-box' } },
-            h(MarketEsTab, Object.assign({ t }, props)),
-          ),
-        );
-        register('sidebar.panellist', { id: NS, order: 1, label: () => t('tab.label') }, (props) => h(PanelIcon, props));
       },
     };
   },

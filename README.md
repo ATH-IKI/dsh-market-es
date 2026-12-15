@@ -1,24 +1,18 @@
 # Market en español (`dsh-market-es`)
 
-¿Ves el **Plugin Market** lleno de plugins increíbles pero todos en inglés? Este plugin añade
-**«Market en español»**: una entrada propia en la barra lateral (icono de globo 🌍) y una pestaña
-con ese mismo nombre en la página **Plugins** de DeepSeek Harness.
+¿Ves el **Plugin Market** lleno de plugins increíbles pero todos en inglés? Este plugin
+**traduce el Plugin Market oficial al español, desde dentro y sin pestañas propias**.
 
-Y desde la **v1.1** además **traduce el Plugin Market oficial desde dentro**: intercepta la
-respuesta del catálogo y le inyecta la descripción en español (`description.es`), que el panel
-oficial muestra sin enterarse. Un interruptor en la barra de herramientas de «Market en español»
-lo activa o desactiva. Ya no hace falta elegir entre los dos mercados.
+Desde la **v2.0** el motor vive en el **servidor**: envuelve el cargador del catálogo de
+`dshmarket` y cada descripción que pide el Discover oficial (escritorio o web) llega ya
+traducida al español, con **caché persistente** (se calienta sola al arrancar). El panel oficial
+no se entera: para él es una respuesta normal de su propio catálogo.
 
-> **EN:** A Spanish-language storefront for the DSH community catalog. A sidebar entry (globe
-> icon) and a Plugins-page tab show the same plugins as *Discover* with machine-translated
-> descriptions (Microsoft → Google → MyMemory, cached), Spanish category names and security
-> warnings, search in Spanish, and one-click install through the official installer. The UI is
-> always Spanish, whatever the app language. Outbound traffic: public catalog, translation
-> lookups, and the install request when you press Install.
->
-> **v1.1:** it can also translate the **official Plugin Market itself**: the catalog response is
-> intercepted and given a Spanish `description` that the official panel picks up natively.
-> Toggleable from the «Market en español» toolbar.
+> **EN:** Translates the official DSH Plugin Market itself. A server-side wrapper around
+> `dshmarket`'s catalog loader rewrites plugin descriptions to Spanish (Microsoft → Google →
+> MyMemory cascade, persistent cache warmed at startup), so desktop and web clients both see
+> Spanish cards in the official *Discover* tab. A «Traductor ES» switch next to *AI search* turns
+> it on/off. No separate tab or panel anymore — just the official market, in Spanish.
 
 ## Instalación
 
@@ -31,58 +25,51 @@ dsh plugin --profile web add github:ATH-IKI/dsh-market-es
 
 ## Qué hace
 
-- Abre desde cualquier parte: **entrada en la barra lateral** (globo 🌍, «Market en español») o
-  pestaña con el mismo nombre dentro de la página **Plugins**.
-- Muestra el mismo catálogo comunitario que la pestaña *Discover* de `dshmarket`, con:
-  - **Descripciones traducidas al español** automáticamente (traducción bajo demanda: solo se
-    traducen las tarjetas que ves, y el resultado queda en caché para la próxima).
-  - **Categorías en español** (traducidas a mano, 23 fijas).
-  - **Alertas de seguridad en español** (`capabilityRedLines`): por ejemplo «lee credenciales y
-    tiene acceso a la red» — clave para decidir qué instalas.
-  - Chips de accesos (`capabilities`) en español: shell, red, archivos, credenciales, etc.
-- **Busca en español**: tu búsqueda se traduce al inglés para encontrar coincidencias en las
-  descripciones originales.
-- Botón **Instalar** que reutiliza el instalador oficial de `dshmarket`
-  (`POST /dsh-market/install`) — el mismo que usa la pestaña Discover.
-- Ficha ampliada de cada plugin con la descripción en español y el texto original en inglés,
-  estrellas, descargas, versión, enlaces (repo / ficha / npm) y comando de instalación copiable.
-- **Traducción del Plugin Market oficial** (v1.1, activada por defecto): cuando el panel oficial
-  pide el catálogo (`/dsh-market/registry`), la respuesta llega con `description.es` añadido — el
-  oficial muestra español solo porque su propia cascada dice `description[lang] || description.en`.
-  El inglés original queda intacto, comparte caché con esta pestaña, y el interruptor
-  **«Traducir el Market oficial»** de la barra de herramientas lo enciende o apaga.
-  Además (v1.2), el interruptor **«Traductor ES»** aparece directamente en la barra del Discover
-  oficial, al lado de *AI search*, con el mismo look que los controles nativos del market.
+- **Traduce las descripciones del Discover oficial** (plugins y sus tarjetas: descripción
+  principal y detalles) al español, en el panel oficial y en cualquier cliente (desktop/web),
+  sin que el market haga nada distinto.
+- **Caché persistente** en `~/.dsh/dsh-market-es/cache.json`: cada texto solo se traduce una
+  vez; el arranque hace *warm-up* de los textos nuevos del catálogo.
+- **Interruptor «Traductor ES»** en la barra del Discover oficial, junto a *AI search*, con el
+  look nativo: al apagarlo, el servidor deja de traducir y todo vuelve al inglés original al
+  recargar. Su estado se sincroniza con el servidor (`GET/POST /dsh-market-es/settings`) y
+  sobrevive reinicios.
+- **Traducción bajo demanda con cola**: los textos que aún no están en caché se sirven en
+  inglés y se reemplazan al traducir; nunca bloquea la carga del catálogo.
+- Se apaga solo si `dshmarket` no está: no registra nada ni estorba.
 
 ## Motores de traducción
 
-En cadena con *fallback* automático (y enfriamiento de 60 s por motor que falle):
+En cadena con *fallback* automático (y enfriamiento por motor que falle):
 
 1. **Microsoft** (traductor de Microsoft Edge, gratuito, por lotes)
 2. **Google** (endpoint `translate.googleapis.com` sin clave)
 3. **MyMemory** (último recurso, cuota diaria pequeña)
 
-Puedes forzar uno o apagar la traducción (mostraría solo inglés) desde el selector de la pestaña.
-La preferencia se guarda en `localStorage`.
-
 ## Qué NO hace
 
-- No modifica el código de `dshmarket` (ni su servidor ni su UI): la pestaña usa puntos de
-  extensión oficiales (panel propio + entrada de barra lateral + `plugins.tab`), y la traducción
-  del Market oficial es una capa opcional sobre la respuesta del catálogo, desactivable con un
-  interruptor y transparente para el panel.
+- **No tiene pestaña ni panel propio** (desde v2.0; antes «Market en español»). Tampoco
+  envuelve `fetch` del cliente: todo ocurre en el servidor, una sola vez por texto y por perfil.
+- No modifica archivos de `dshmarket`: el envoltorio se aplica en memoria sobre su cargador de
+  catálogo y se puede retirar quitando el plugin (kill-switch: `registry.js.dshme-orig` si
+  prefieres restaurar el archivo base).
 - No envía tus datos: las únicas salidas son el catálogo público
-  (`awesome-dsh-plugin.com/plugins.json`), las consultas de traducción y la orden de instalar al
-  pulsar **Instalar**.
+  (`awesome-dsh-plugin.com/plugins.json`) y las consultas de traducción.
 
 ## Requisitos
 
-- Nada obligatorio. Con `dshmarket` (pestaña Discover) instalado, el botón **Instalar** usa su mismo
-  instalador. Sin él, usa el diálogo oficial de instalación de la propia página Plugins.
+- `dshmarket` (el Plugin Market oficial) para que haya catálogo que traducir. Sin él, el plugin
+  queda inofensivamente inactivo.
+
+## Autochequeo
+
+```
+node test-patch.mjs   # 9/9: hidratación de caché, trim, cola, puertas de estado…
+```
 
 ## Idiomas de la interfaz
 
-La interfaz del plugin está **fijada en español** (no depende del idioma de la app — al fin y al
-cabo, ese es el punto del plugin). El contenido del catálogo se traduce siempre al español.
+El interruptor y sus textos están **fijados en español** (no depende del idioma de la app — al
+fin y al cabo, ese es el punto del plugin).
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
