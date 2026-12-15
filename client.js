@@ -263,7 +263,17 @@ window.__ModuleLoader__.load({
     const settings = Object.assign({ engine: 'auto', sort: 'featured', marketAuto: true }, loadJson(LS_SET, {}));
 
     /** Traducción ya enlazada; la asigna apply() para que el overlay la use sin props. */
-    let T = (key) => key;
+    // Fallback con el diccionario español del módulo: T queda utilizable ANTES
+    // de que apply() lo reasigne con el servicio locale del host. (v2.0.2: el
+    // pill del Discover se construía con «t» minúscula, inexistente: el
+    // ReferenceError lo tragaba el try/catch y la píldora no pintaba jamás.)
+    let T = (key, ...args) => {
+      let text = (DICT.es && DICT.es[key]) || key;
+      args.forEach((arg, i) => {
+        text = text.split('{' + i + '}').join(String(arg));
+      });
+      return text;
+    };
 
     function saveSettings() {
       try {
@@ -1175,7 +1185,7 @@ window.__ModuleLoader__.load({
           ),
           h(
             'label',
-            { style: { display: 'flex', gap: 6, alignItems: 'center', color: C.dim, fontSize: 12, cursor: 'pointer' }, title: t('autoTrans.title') },
+              { style: { display: 'flex', gap: 6, alignItems: 'center', color: C.dim, fontSize: 12, cursor: 'pointer' }, title: T('autoTrans.title') },
             h('input', {
               type: 'checkbox',
               checked: settings.marketAuto !== false,
@@ -1449,15 +1459,15 @@ window.__ModuleLoader__.load({
       const wrap = document.createElement('span');
       wrap.className = p + 'aiGroup';
       wrap.setAttribute('data-dshme-es-toggle', 'true');
-      wrap.title = t('autoTrans.title');
+      wrap.title = T('autoTrans.title');
       wrap.addEventListener('mousedown', (event) => event.preventDefault());
       const lab = document.createElement('span');
       lab.className = p + 'aiLabel';
-      lab.textContent = t('autoTrans.short');
+      lab.textContent = T('autoTrans.short');
       const button = document.createElement('button');
       button.type = 'button';
       button.setAttribute('role', 'switch');
-      button.setAttribute('aria-label', t('autoTrans.title'));
+      button.setAttribute('aria-label', T('autoTrans.title'));
       const paint = () => {
         const on = settings.marketAuto !== false;
         button.setAttribute('aria-checked', String(on));
