@@ -49,10 +49,13 @@ En cadena con *fallback* automático (y enfriamiento por motor que falle):
 ## Qué NO hace
 
 - **No tiene pestaña ni panel propio** (desde v2.0; antes «Market en español»). Tampoco
-  envuelve `fetch` del cliente: todo ocurre en el servidor, una sola vez por texto y por perfil.
-- No modifica archivos de `dshmarket`: el envoltorio se aplica en memoria sobre su cargador de
-  catálogo y se puede retirar quitando el plugin (kill-switch: `registry.js.dshme-orig` si
-  prefieres restaurar el archivo base).
+  envuelve `fetch` del cliente. La traducción ocurre en el servidor local, una sola vez por
+  texto y por perfil (caché persistente en `~/.dsh/dsh-market-es/`), más una capa DOM que
+  repasa las tarjetas visibles y pregunta al mismo servidor por lo que falte.
+- **Parchea `lib/registry.js` de `dshmarket` en disco** (desde v2.0.6), con respaldo
+  `registry.js.dshme-orig` y marcador `loadRegistry v3`. Si `dshmarket` se actualiza y
+  sobrescribe ese archivo, el plugin lo vuelve a parchear solo al montar (tras reiniciar la
+  app). Kill-switch: restaurar el respaldo, o desinstalar el plugin.
 - No envía tus datos: las únicas salidas son el catálogo público
   (`awesome-dsh-plugin.com/plugins.json`) y las consultas de traducción.
 
