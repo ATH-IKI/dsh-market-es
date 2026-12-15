@@ -1458,6 +1458,11 @@ window.__ModuleLoader__.load({
       const p = first.slice(0, at); // prefijo del módulo CSS, p. ej. «nUhMVa_»
       const wrap = document.createElement('span');
       wrap.className = p + 'aiGroup';
+      // .aiGroup es position:absolute con right:8px: si copio la clase tal cual,
+      // la píldora monta ENCIMA del grupo de «AI search». El right propio se
+      // calcula del ancho real de ese grupo (con fallback si está oculto).
+      const gWidth = aiGroup.offsetWidth;
+      wrap.style.right = (gWidth > 8 ? gWidth + 16 : 96) + 'px';
       wrap.setAttribute('data-dshme-es-toggle', 'true');
       wrap.title = T('autoTrans.title');
       wrap.addEventListener('mousedown', (event) => event.preventDefault());
@@ -1491,17 +1496,25 @@ window.__ModuleLoader__.load({
 
     function injectEsToggle() {
       try {
-        if (document.querySelector('[data-dshme-es-toggle]')) return;
-        // primer aiGroup VISIBLE (hay ocultos en otras pestañas del panel)
+        // primer aiGroup VISIBLE que NO sea nuestra propia píldora (hay
+        // ocultos en otras pestañas del panel, y nuestra píldora también usa
+        // la clase aiGroup)
         const groups = document.querySelectorAll('[class*="aiGroup"]');
         let group = null;
         for (const g of groups) {
-          if (g.offsetParent !== null) {
+          if (g.offsetParent !== null && !g.hasAttribute('data-dshme-es-toggle')) {
             group = g;
             break;
           }
         }
         if (!group) group = groups[0] || null;
+        const existing = document.querySelector('[data-dshme-es-toggle]');
+        if (existing) {
+          // ya existe: solo se le recalcula el desplazamiento (la longitud de
+          // «AI search» cambia con el idioma de la app)
+          if (group && group.offsetWidth > 8) existing.style.right = (group.offsetWidth + 16) + 'px';
+          return;
+        }
         if (!group || !group.parentNode) return;
         const node = buildEsToggle(group);
         if (node) group.parentNode.insertBefore(node, group.nextSibling);
@@ -1510,15 +1523,74 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /* Prioridad de traducción: la caché del servidor se llena en orden de
+     * catálogo, pero la rejilla se ordena por popularidad — sin avisar, las
+     * tarjetas visibles son las últimas en traducirse (la sensación de «estuvo
+     * en español y se quitó»). El cliente manda los ~16 nombres que hay en
+     * pantalla y el servidor los atiende primero. Es lo mejor posible con
+     * heurística de DOM: si algo falla no pasa nada (la cola normal responde). */
+    let prioTimer = 0;
+    let prioLast = '';
+    let prioSent = 0;
+    function visiblePluginNames() {
+      const names = [];
+      const buttons = Array.from(document.querySelectorAll('button')).filter(
+        (b) => /^(Install|Instalar)$/.test((b.textContent || '').trim()) && b.offsetParent !== null,
+      );
+      for (const b of buttons) {
+        let card = null;
+        for (let el = b.parentElement, i = 0; el && i < 6; i++, el = el.parentElement) {
+          if (/card/i.test(typeof el.className === 'string' ? el.className : '')) {
+            card = el;
+            break;
+          }
+        }
+        const scope = card || b.parentElement?.parentElement || b.parentElement;
+        if (!scope) continue;
+        const titleEl = scope.querySelector('h3, h4, [class*="title"], [class*="name"], strong');
+        const raw = ((titleEl && titleEl.textContent) || scope.textContent || '').trim();
+        const name = raw.split('\n')[0].trim().slice(0, 64);
+        if (name.length >= 3) names.push(name);
+        if (names.length >= 16) break;
+      }
+      return names;
+    }
+    function schedulePriority() {
+      if (prioTimer) return;
+      prioTimer = setTimeout(() => {
+        prioTimer = 0;
+        try {
+          if (settings.marketAuto === false) return; // OFF: nada que priorizar
+          const names = visiblePluginNames();
+          if (!names.length) return;
+          const joined = names.join('|');
+          const now = Date.now();
+          if (joined === prioLast && now - prioSent < 60000) return;
+          if (now - prioSent < 8000) return;
+          prioLast = joined;
+          prioSent = now;
+          fetch(api('dsh-market-es/priority'), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ names }),
+          }).catch(() => {});
+        } catch {
+          /* mejor esfuerzo: la cola normal responde */
+        }
+      }, 1200);
+    }
+
     if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
       new MutationObserver(() => {
         if (esToggleTimer) return;
         esToggleTimer = setTimeout(() => {
           esToggleTimer = 0;
           injectEsToggle();
+          schedulePriority();
         }, 350);
       }).observe(document.documentElement, { childList: true, subtree: true });
       injectEsToggle();
+      schedulePriority();
       pullEsState();
     }
 

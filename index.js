@@ -117,8 +117,11 @@ function makeTranslate(ctx, state, cache, logger, opts = {}) {
       const t = setTimeout(r, ms);
       if (typeof t.unref === 'function') t.unref();
     });
-  async function gate() {
-    while (active >= maxActive) await new Promise((r) => waiters.push(r));
+  async function gate(priority) {
+    // La cola es FIFO, pero los trabajos prioritarios (tarjetas que el usuario
+    // tiene EN PANTALLA, vía /dsh-market-es/priority) se ponen al frente.
+    while (active >= maxActive)
+      await new Promise((r) => (priority ? waiters.unshift(r) : waiters.push(r)));
     active += 1;
     const wait = minGapMs - (Date.now() - lastStart);
     if (wait > 0) await nap(wait);
@@ -170,7 +173,7 @@ function makeTranslate(ctx, state, cache, logger, opts = {}) {
 
   const inflight = new Map();
 
-  return async function translate(text) {
+  return async function translate(text, priority) {
     try {
       if (state.enabled === false) return text;
       const src = String(text || '').trim();
@@ -183,7 +186,7 @@ function makeTranslate(ctx, state, cache, logger, opts = {}) {
       const retryAt = failed.get(key);
       if (retryAt && Date.now() < retryAt) return text;
       const job = (async () => {
-        await gate();
+        await gate(priority === true);
         let out = null;
         try {
           out = (await viaService(src)) ?? (noGtx ? null : await viaGtx(src));
@@ -212,7 +215,13 @@ function makeTranslate(ctx, state, cache, logger, opts = {}) {
 // (__dshme*) y llama a los símbolos de globalThis: cero acoplamiento con el
 // resto del módulo. La memo WeakMap preserva la identidad de objeto que el
 // paginador del cliente exige (routes.js compara registry por ===).
-const PATCH_BANNER = '/* dsh-market-es: traduccion ES en loadRegistry (cache-first, memo WeakMap; no muta el original) */';
+// El prefijo es estable entre versiones: sirve para detectar un parche viejo y
+// actualizarlo (quitar la envoltura anterior y re-parchear con la nueva).
+const PATCH_BANNER =
+  '/* dsh-market-es: traduccion ES en loadRegistry v3 (cache-first, memo WeakMap; publica el ultimo catalogo) */';
+const PATCH_PREFIX = '/* dsh-market-es: traduccion ES en loadRegistry';
+const LASTREG_SYM = Symbol.for('dsh-market-es.lastRegistry');
+const ROUTES_SYM = Symbol.for('dsh-market-es.routes');
 
 const PATCH_WRAPPER = `
 ${PATCH_BANNER}
@@ -272,9 +281,9 @@ export function loadRegistry(region = activeRegion()) {
         const ns = G[Symbol.for('dsh-market-es.state')];
         if (!ns || ns.enabled === false) return r;
         const hit = __dshmeMemo.get(r);
-        if (hit) return hit;
-        const res = __dshmeSync(r);
-        if (res.complete) __dshmeMemo.set(r, res.out);
+        const res = hit ? { out: hit } : __dshmeSync(r);
+        if (!hit && res.complete) __dshmeMemo.set(r, res.out);
+        try { G[Symbol.for('dsh-market-es.lastRegistry')] = res.out; } catch {}
         return res.out;
     });
 }
@@ -341,7 +350,15 @@ async function ensureRegistryPatch(logger) {
   } catch {
     return false;
   }
-  if (source.includes('__dshmeMemo')) return true; // ya parcheado
+  if (source.includes('__dshmeMemo')) {
+    if (source.includes('loadRegistry v3')) return true; // ya con la envoltura actual
+    const old = source.indexOf(PATCH_PREFIX);
+    if (old < 0) return true; // envoltura irreconocible: no la toco
+    // Mejora en caliente: quito la envoltura vieja (es el final del archivo) y
+    // deshago el renombrado para re-parchear abajo con la envoltura nueva.
+    source = source.slice(0, old).replace('function loadRegistryBase(region = activeRegion()) {', ANCHOR);
+    log(logger, 'info', 'actualizando el parche de dshmarket a la envoltura v3');
+  }
   const at = source.indexOf(ANCHOR);
   if (at < 0) {
     log(logger, 'warn', 'dshmarket cambió loadRegistry de sitio — parche en pausa (Market en inglés, cero riesgo)');
@@ -399,44 +416,142 @@ export function apply(ctx) {
       }
     };
 
-    // Ruta propia del toggle: el cliente POSTea {enabled}; persiste y al instante
-    // el wrapper server-side obedece (mismo objeto en memoria).
-    const webServer = ctx.get('webServer');
-    const disposeRoute =
-      webServer?.register?.({
-        kind: 'exact',
-        path: '/dsh-market-es/settings',
-        handler: async (request, response) => {
-          try {
-            if (request.method === 'GET') {
-              response.writeHead(200, { 'content-type': 'application/json' });
-              response.end(JSON.stringify({ enabled: state.enabled !== false }));
-              return;
-            }
-            const chunks = [];
-            let size = 0;
-            for await (const chunk of request) {
-              size += chunk.length;
-              if (size > 4096) break;
-              chunks.push(chunk);
-            }
-            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-            if (typeof body.enabled === 'boolean') {
-              state.enabled = body.enabled;
-              scheduleWrite(STATE_FILE, JSON.stringify(state));
-            }
-            response.writeHead(200, { 'content-type': 'application/json' });
-            response.end(JSON.stringify({ enabled: state.enabled }));
-          } catch {
-            try {
-              response.writeHead(400);
-              response.end('bad request');
-            } catch {
-              /* respuesta ya iniciada */
-            }
-          }
-        },
-      }) ?? null;
+    // Rutas del toggle y de prioridad. El webServer puede NO estar compuesto
+    // todavía cuando este efecto corre (dshmarket mismo espera a que lo esté),
+    // y ctx.get de un servicio inexistente no resuscribe el efecto: por eso la
+    // versión anterior nunca montaba la ruta (404). Reintento con temporizador
+    // y guarda global para no duplicar registros si el plugin se remonta.
+    const persistState = (ns) => {
+      try {
+        const tmp = STATE_FILE + '.tmp';
+        writeFileSync(tmp, JSON.stringify(ns));
+        renameSync(tmp, STATE_FILE);
+      } catch {
+        /* sin disco: el estado vive en memoria igual */
+      }
+    };
+    const readBody = async (request, cap) => {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of request) {
+        size += chunk.length;
+        if (size > cap) break;
+        chunks.push(chunk);
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    };
+    const handleSettings = async (request, response) => {
+      try {
+        const ns = globalThis[STATE_SYM] || state;
+        if (request.method === 'GET') {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ enabled: ns.enabled !== false }));
+          return;
+        }
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'GET, POST' });
+          response.end();
+          return;
+        }
+        const body = JSON.parse((await readBody(request, 4096)) || '{}');
+        if (typeof body.enabled === 'boolean') {
+          ns.enabled = body.enabled;
+          persistState(ns);
+          log(logger, 'info', 'toggle ' + (body.enabled ? 'ON (espanol)' : 'OFF (ingles)'));
+        }
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ enabled: ns.enabled !== false }));
+      } catch {
+        try {
+          response.writeHead(400);
+          response.end('bad request');
+        } catch {
+          /* respuesta ya iniciada */
+        }
+      }
+    };
+    const handlePriority = async (request, response) => {
+      try {
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' });
+          response.end();
+          return;
+        }
+        const body = JSON.parse((await readBody(request, 8192)) || '{}');
+        const names = Array.isArray(body.names) ? body.names.slice(0, 30) : [];
+        const reg = globalThis[LASTREG_SYM];
+        const tr = globalThis[TRANSLATE_SYM];
+        const plugins = Array.isArray(reg?.plugins) ? reg.plugins : [];
+        let queued = 0;
+        for (const raw of names) {
+          const want = String(raw || '').trim().toLowerCase();
+          if (want.length < 3) continue;
+          // El titulo del DOM puede venir truncado o con basura: coincidencia
+          // suelta por prefijo corto. Nombres desconocidos se ignoran sin ruido.
+          const hit = plugins.find((p) => {
+            const n = String(p?.name || '').toLowerCase();
+            if (!n) return false;
+            if (n === want) return true;
+            const a = want.slice(0, Math.min(want.length, 16));
+            const b = n.slice(0, Math.min(n.length, 16));
+            return (a.length >= 8 && n.startsWith(a)) || (b.length >= 8 && want.startsWith(b));
+          });
+          if (!hit) continue;
+          const d = hit.description;
+          const src = typeof d === 'string' ? d : d && typeof d.en === 'string' ? d.en : null;
+          if (!src || src.length < 4) continue;
+          queued += 1;
+          if (typeof tr === 'function') Promise.resolve(tr(src, true)).catch(() => {});
+        }
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ queued }));
+      } catch {
+        try {
+          response.writeHead(400);
+          response.end('bad request');
+        } catch {
+          /* respuesta ya iniciada */
+        }
+      }
+    };
+    if (!globalThis[ROUTES_SYM]) {
+      globalThis[ROUTES_SYM] = { pending: true };
+      const mountRoutes = () => {
+        try {
+          const webServer = ctx.get('webServer');
+          if (!webServer?.register) return false;
+          const offA = webServer.register({ kind: 'exact', path: '/dsh-market-es/settings', handler: handleSettings });
+          const offB = webServer.register({ kind: 'exact', path: '/dsh-market-es/priority', handler: handlePriority });
+          const old = globalThis[ROUTES_SYM];
+          if (old && old.timer) clearInterval(old.timer);
+          globalThis[ROUTES_SYM] = {
+            dispose: () => {
+              if (old && old.timer) clearInterval(old.timer);
+              for (const off of [offA, offB]) {
+                try {
+                  if (typeof off === 'function') off();
+                  else if (off && typeof off.dispose === 'function') off.dispose();
+                } catch {
+                  /* ya desmontada */
+                }
+              }
+            },
+          };
+          log(logger, 'info', 'rutas /dsh-market-es/settings y /priority montadas');
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      if (!mountRoutes()) {
+        const holder = globalThis[ROUTES_SYM];
+        holder.timer = setInterval(() => {
+          if (mountRoutes()) clearInterval(holder.timer);
+        }, 4000);
+        holder.timer.unref?.();
+        setTimeout(() => clearInterval(holder.timer), 10 * 60 * 1000).unref?.();
+      }
+    }
 
     // El parche entra en segundo plano (leer/escribir/validar no deben bloquear
     // el montaje). Si se aplicó, un reconcile HMR lo estrena sin reiniciar.
@@ -492,7 +607,16 @@ export function apply(ctx) {
     }
 
     return () => {
-      if (typeof disposeRoute === 'function') disposeRoute();
+      const mounted = globalThis[ROUTES_SYM];
+      if (mounted) {
+        try {
+          if (typeof mounted.dispose === 'function') mounted.dispose();
+          else if (mounted.timer) clearInterval(mounted.timer);
+        } catch {
+          /* ya desmontadas */
+        }
+        globalThis[ROUTES_SYM] = null;
+      }
       // NO borro los símbolos: el módulo parcheado puede vivir un reconcile más.
     };
   });
