@@ -149,7 +149,16 @@ function makeTranslate(ctx, state, cache, logger, opts = {}) {
     if (!translator?.resolve || !translator?.translate) return null;
     try {
       const spec = translator.resolve({ text, targetLanguage: 'es' });
-      const out = await translator.translate(spec);
+      // SIN espera infinita: el traductor oficial se cuelga con ciertos textos
+      // y el job secuestraba su puesto en el semaforo y el inflight PARA SIEMPRE
+      // (asi nacen las tarjetas tercas que nunca se traducen, ej.
+      // dsh-mobile-plugin: gtx la saca en 150 ms pero el zombie la bloqueaba).
+      const out = await Promise.race([
+        Promise.resolve()
+          .then(() => translator.translate(spec))
+          .catch(() => null),
+        nap(9000).then(() => null),
+      ]);
       return typeof out === 'string' && out.trim() ? out : null;
     } catch {
       return null;
@@ -181,7 +190,13 @@ function makeTranslate(ctx, state, cache, logger, opts = {}) {
       if (!src || src.length < 4) return text;
       const key = 'es:' + hash32(src);
       if (typeof cache[key] === 'string') return cache[key];
-      if (inflight.has(key)) return inflight.get(key);
+      const pending = inflight.get(key);
+      if (pending) {
+        // Un inflight con mas de un minuto es un zombie (colgado en la red o
+        // en el traductor oficial): se descarta y se rehace el intento.
+        if (Date.now() - pending.t0 < 60000) return pending.p;
+        inflight.delete(key);
+      }
       // Backoff: un texto que ya falló no se reintenta en failTtlMs. Antes,
       // cada lectura del catálogo rearmaba la tormenta de los mismos fallidos.
       const retryAt = failed.get(key);
@@ -208,7 +223,7 @@ function makeTranslate(ctx, state, cache, logger, opts = {}) {
         failed.set(key, Date.now() + Math.min(failTtlMs * 2 ** (n - 1), 30 * 60 * 1000));
         return text;
       })();
-      inflight.set(key, job);
+      inflight.set(key, { p: job, t0: Date.now() });
       return await job;
     } catch {
       return text;
