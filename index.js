@@ -425,6 +425,29 @@ export function apply(ctx) {
     }
 
     const cache = readJsonSafe(CACHE_FILE, {});
+    // Cachilla semilla empaquetada (~15.7k textos ya traducidos): cualquier
+    // instalacion nueva (Windows/macOS/Linux) abre la tienda en espanol desde
+    // el minuto 0. Solo rellena claves FALTANTES: nunca pisa una traduccion
+    // local (la nuestra es mas fresca) y sin seed en el paquete es un no-op.
+    try {
+      const seedFile = path.join(path.dirname(fileURLToPath(import.meta.url)), 'seed', 'cache.json');
+      if (existsSync(seedFile)) {
+        const seed = JSON.parse(readFileSync(seedFile, 'utf8'));
+        let added = 0;
+        for (const k in seed) {
+          if (typeof cache[k] !== 'string' && typeof seed[k] === 'string') {
+            cache[k] = seed[k];
+            added += 1;
+          }
+        }
+        if (added > 0) {
+          scheduleWrite(CACHE_FILE, cache);
+          if (logger && typeof logger.info === 'function') logger.info('dsh-market-es: seed merged (' + added + ' entries)');
+        }
+      }
+    } catch {
+      /* seed roto o ausente: seguimos con la cola normal, cero riesgo */
+    }
     const state = readJsonSafe(STATE_FILE, { enabled: true });
     if (typeof state.enabled !== 'boolean') state.enabled = true;
 

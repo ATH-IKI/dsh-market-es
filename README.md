@@ -30,6 +30,10 @@ dsh plugin --profile web add github:ATH-IKI/dsh-market-es
   sin que el market haga nada distinto.
 - **Caché persistente** en `~/.dsh/dsh-market-es/cache.json`: cada texto solo se traduce una
   vez; el arranque hace *warm-up* de los textos nuevos del catálogo.
+- **Caché semilla empaquetada** (`seed/cache.json`, ~15.7k textos ya traducidos): cualquier
+  instalación nueva —Windows, macOS o Linux— abre el Market **en español desde el minuto 0**,
+  sin horas de calentamiento. Al montar solo rellena claves faltantes (nunca pisa traducciones
+  locales más frescas). Para refrescarla antes de publicar: `node tools/refresh-seed.mjs`.
 - **Interruptor «Traductor ES»** en la barra del Discover oficial, junto a *AI search*, con el
   look nativo: al apagarlo, el servidor deja de traducir y todo vuelve al inglés original al
   recargar. Su estado se sincroniza con el servidor (`GET/POST /dsh-market-es/settings`) y

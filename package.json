@@ -1,6 +1,6 @@
 {
   "name": "dsh-market-es",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "type": "module",
   "description": "Traduce el Plugin Market oficial al español: motor de traducción en el servidor con caché persistente e interruptor «Traductor ES» en la barra del Discover.",
   "license": "MIT",
@@ -24,6 +24,7 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "seed/cache.json",
     "README.md"
   ],
   "dsh": {
