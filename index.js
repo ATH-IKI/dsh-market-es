@@ -223,23 +223,6 @@ const PATCH_PREFIX = '/* dsh-market-es: traduccion ES en loadRegistry';
 const LASTREG_SYM = Symbol.for('dsh-market-es.lastRegistry');
 const ROUTES_SYM = Symbol.for('dsh-market-es.routes');
 
-/* Reconcile que NUNCA tumba al host. Aprenderlo a golpes: reconcileProfile es
- * async y fuera de runExclusive su rejection llega sin dueño al proceso →
- * "fatal load failure" y la app se cierra. Aquí se ejecuta dentro de
- * runExclusive si el servicio lo ofrece, y cualquier rechazo se traga: lo peor
- * que puede pasar es que la cache del market venza sola en ~10 min. */
-function safeReconcile(ctx) {
-  try {
-    const hmr = ctx.get('hmr');
-    if (!hmr || typeof hmr.reconcileProfile !== 'function') return;
-    const op = () => hmr.reconcileProfile();
-    const p = typeof hmr.runExclusive === 'function' ? hmr.runExclusive(op) : op();
-    Promise.resolve(p).catch(() => {});
-  } catch {
-    /* ni un toggle vale un cierre del harness */
-  }
-}
-
 const PATCH_WRAPPER = `
 ${PATCH_BANNER}
 const __dshmeMemo = new WeakMap();
@@ -395,7 +378,7 @@ async function ensureRegistryPatch(logger) {
       return false;
     }
     renameSync(tmp, file);
-    log(logger, 'info', 'parche aplicado a registry.js (backup .dshme-orig) — pidiendo recarga HMR');
+    log(logger, 'info', 'parche aplicado a registry.js (backup .dshme-orig) — el market lo cargara al reiniciar la app');
     return true;
   } catch (error) {
     log(logger, 'error', 'parche falló', error?.message ?? error);
@@ -475,17 +458,11 @@ export function apply(ctx) {
           ns.enabled = body.enabled;
           persistState(ns);
           log(logger, 'info', 'toggle ' + (body.enabled ? 'ON (espanol)' : 'OFF (ingles)'));
-          // La ruta oficial cachea la respuesta del catalogo ~10 min
-          // (CATALOG_SNAPSHOT_TTL_MS): aunque el toggle cambie, seguiria
-          // sirviendo el snapshot viejo. Un reconcile remonta dshmarket, borra
-          // esas caches y la siguiente lectura del Discover ya obedece.
-          setTimeout(() => {
-            try {
-              safeReconcile(ctx);
-            } catch {
-              /* sin hmr: la cache vence sola en ~10 min */
-            }
-          }, 500).unref?.();
+          // Nada de HMR desde aqui: invocar reconcileProfile mal invocado
+          // tumba el host (leccion del crash de v2.0.4). El toggle cambia el
+          // estado al instante para toda lectura nueva; la ruta oficial sirve
+          // su instantanea hasta ~10 min y alli obedece. Reiniciar la app la
+          // fuerza al momento.
         }
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ enabled: ns.enabled !== false }));
@@ -591,13 +568,9 @@ export function apply(ctx) {
         /* degradación suave: Market en inglés */
       }
       if (changed) {
-        setTimeout(() => {
-          try {
-            safeReconcile(ctx);
-          } catch {
-            /* sin hmr: próximo arranque natural lo levanta */
-          }
-        }, 1500).unref?.();
+        // Sin recarga en caliente: el parche ya esta en disco y el proximo
+        // arranque lo importa. Tocarle el HMR al harness desde un plugin fue
+        // exactamente como se cae la app; mejor cero ingenieria heroe.
       }
     })();
 
