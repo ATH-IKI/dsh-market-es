@@ -454,10 +454,21 @@ export function apply(ctx) {
           return;
         }
         const body = JSON.parse((await readBody(request, 4096)) || '{}');
-        if (typeof body.enabled === 'boolean') {
+        if (typeof body.enabled === 'boolean' && ns.enabled !== body.enabled) {
           ns.enabled = body.enabled;
           persistState(ns);
           log(logger, 'info', 'toggle ' + (body.enabled ? 'ON (espanol)' : 'OFF (ingles)'));
+          // La ruta oficial cachea la respuesta del catalogo ~10 min
+          // (CATALOG_SNAPSHOT_TTL_MS): aunque el toggle cambie, seguiria
+          // sirviendo el snapshot viejo. Un reconcile remonta dshmarket, borra
+          // esas caches y la siguiente lectura del Discover ya obedece.
+          setTimeout(() => {
+            try {
+              ctx.get('hmr')?.reconcileProfile?.();
+            } catch {
+              /* sin hmr: la cache vence sola en ~10 min */
+            }
+          }, 500).unref?.();
         }
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ enabled: ns.enabled !== false }));
